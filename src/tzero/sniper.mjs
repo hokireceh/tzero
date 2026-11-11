@@ -1,0 +1,710 @@
+// Sniper logic — pure, testable helpers. No network, no signing here.
+// The runner (scripts/sniper.mjs) owns network calls and broadcasting.
+// The sniper traces NEW tokens from other users via the live trade feed
+// (GET /api/feed) and buys tiny amounts early. Exits are PROFIT-FIRST
+// (user, 2026-11-11 21:45 WIB): take-profit +50% (sell 50%), stop-loss
+// -30% (sell 100%), with the liftoff schedule and 4h cut-loss as
+// backstops. Points are NOT chased here — points come from GB (1,400/
+// mission); crew +150 for outside missions is UNVERIFIED, fuel 10 is a
+// bonus, and the 60-min fuel hold never gates selling.
+//
+// Size (user-delegated decision, 2026-11-11 17:41 WIB): 0.01 ETH/token,
+// max 3/day. 0.01 is the minimum that unlocks crew +150 IF the sniped
+// mission liftoffs (150 crew + 10 fuel = 160 pts/token). CAVEAT: crew
+// +150 for OUTSIDE (non-GB) missions is UNVERIFIED — the points rule was
+// recorded in a GB context. Verify via /api/points/{sniper wallet} after
+// the first sniped mission liftoffs (see `node scripts/sniper.mjs points`).
+// Buys <0.0005 ETH earn 0 points; 0.01 also keeps max exposure at
+// 0.03 ETH/day. 0.03 ETH/token would only add 20 fuel pts while tripling
+// risk, so 0.01 is the sweet spot. Per user decision 2026-11-11 21:45 WIB
+// the sniper is PROFIT-FIRST: points are a bonus, not the goal — size
+// stays 0.01 because it caps daily exposure at 0.03 ETH.
+//
+// Safety rules, all enforced here and in the runner:
+//   - disabled unless config.enabled === true AND the runner gets --live
+//   - every financial parameter must be present and in range; missing or
+//     out-of-range values are rejected, never defaulted
+//   - one buy per token, ever (tracked in state)
+//   - daily buy cap per UTC day, tracked in state
+//   - on-chain progress must be re-checked before buying (API progress can
+//     lag the chain — a mission shown at ~20% may already be graduated)
+//   - $T0 and our own GB tokens are never sniped (exclusion list)
+import { ethers } from 'ethers';
+
+export const T0_TOKEN = '0x15522727F10Ea666Ebb4fD4c23B394580F10FED4';
+
+// Exit schedule (minutes). All measured from the buy / graduation time.
+export const EXIT = Object.freeze({
+  remainingSellDelayMin: 120, // sell the remaining 50% at graduation+2h
+  cutLossAfterMin: 240, // not graduated within 4h of buy -> sell back on curve
+  maxHoldAfterLiftoffMin: 360, // force-sell any remainder at graduation+6h
+  noTradeExitMin: 30, // no trades after our buy for 30 min -> sell back on
+  // curve (user, 2026-11-12: "sniper paling lama 30 menit jika tidak ada
+  // transaksi setelah kita langsung jual aja" + "tidak masalah kita rugi
+  // fee, jika ada anomali langsung jual out tidak masalah daripada
+  // sangkut" — fee loss is acceptable, getting stuck is not).
+});
+
+// Profit-first exits (user decision, 2026-11-11 21:45 WIB): the sniper is
+// for PROFIT — sell for profit, do NOT chase points here; points come
+// from GB. Crew +150 for outside missions is UNVERIFIED and no longer
+// chased; fuel 10 pts/token is a bonus, not a goal; the 60-min fuel hold
+// never gates selling.
+export const PROFIT_EXITS = Object.freeze({
+  takeProfitBps: 5000, // +50% vs buy cost -> sell takeProfitFractionBps
+  takeProfitFractionBps: 5000, // sell 50% of the remaining position
+  stopLossBps: 3000, // -30% vs remaining cost -> sell 100% of remainder
+});
+
+export const SLIPPAGE_BPS_MIN = 10; // 0.1%
+export const SLIPPAGE_BPS_MAX = 5000; // 50% (frontend range)
+
+/** Next sniper wallet: round-robin across funded wallets (user, 2026-11-11:
+ * ALL 20 wallets rotate — "semuanya muter bulat". The sniper used to buy
+ * only from wallet #1; now each buy takes the next funded wallet in turn
+ * and positions record their own walletIndex, so exits sell from the
+ * wallet that bought). Null/undefined anchor starts at the lowest index. */
+export function nextSniperWalletIndex({ lastIndex, fundedIndices }) {
+  const sorted = [...fundedIndices].sort((a, b) => a - b);
+  if (sorted.length === 0) return null;
+  if (lastIndex === null || lastIndex === undefined) return sorted[0];
+  const after = sorted.filter((i) => i > lastIndex);
+  return after.length > 0 ? after[0] : sorted[0];
+}
+
+/** UTC date string for the daily buy cap. */
+export function todayUtc(date = new Date()) {
+  return date.toISOString().slice(0, 10);
+}
+
+export function validateSniperConfig(config) {
+  const errors = [];
+  if (!config || typeof config !== 'object') return ['sniper config is missing or not an object'];
+  if (config.enabled !== true) errors.push('enabled must be true (it is false — sniper stays in dry-run)');
+  let buyWei = null;
+  try {
+    buyWei = ethers.parseEther(String(config.buyEth ?? ''));
+    if (buyWei <= 0n) errors.push('buyEth must be > 0');
+  } catch {
+    errors.push('buyEth must be a valid ETH amount string (e.g. "0.01")');
+  }
+  if (buyWei !== null && buyWei > 0n && buyWei < ethers.parseEther('0.0005')) {
+    errors.push('buyEth below 0.0005 ETH earns 0 points (fuel minimum) — use 0.05 to unlock crew +150');
+  }
+  // Daily buy cap: null/undefined = NO CAP (user, 2026-11-11: "gada
+  // kuota, jalan 24/7 realtime sampai TGE"). When set, it must be an
+  // integer >= 1. The 5% daily loss guard remains the safety brake.
+  if (config.maxBuysPerDayUtc !== null && config.maxBuysPerDayUtc !== undefined && (typeof config.maxBuysPerDayUtc !== 'number' || !Number.isInteger(config.maxBuysPerDayUtc) || config.maxBuysPerDayUtc < 1)) {
+    errors.push('maxBuysPerDayUtc must be an integer >= 1, or null for no daily cap');
+  }
+  if (typeof config.maxProgressBps !== 'number' || !Number.isInteger(config.maxProgressBps) || config.maxProgressBps <= 0 || config.maxProgressBps > 10000) {
+    errors.push('maxProgressBps must be an integer between 1 and 10000');
+  }
+  if (config.maxDailyLossBps !== undefined && (typeof config.maxDailyLossBps !== 'number' || !Number.isInteger(config.maxDailyLossBps) || config.maxDailyLossBps < 1 || config.maxDailyLossBps > 10000)) {
+    errors.push('maxDailyLossBps must be an integer between 1 and 10000 (bps of the sniper wallet balance; default 500 = 5%/day)');
+  }
+  for (const field of ['takeProfitBps', 'takeProfitFractionBps', 'stopLossBps', 'maxHolderShareBps', 'progressExitBps']) {
+    if (config[field] !== undefined && (typeof config[field] !== 'number' || !Number.isInteger(config[field]) || config[field] < 1 || config[field] > 10000)) {
+      errors.push(`${field} must be an integer between 1 and 10000 (bps; defaults: takeProfitBps 5000, takeProfitFractionBps 5000, stopLossBps 3000, maxHolderShareBps 3000, progressExitBps 7500)`);
+    }
+  }
+  if (typeof config.maxAgeMin !== 'number' || !(config.maxAgeMin > 0)) {
+    errors.push('maxAgeMin must be a number > 0 (minutes)');
+  }
+  if (config.noTradeExitMin !== undefined && (typeof config.noTradeExitMin !== 'number' || !Number.isInteger(config.noTradeExitMin) || config.noTradeExitMin < 1)) {
+    errors.push('noTradeExitMin must be an integer >= 1 (minutes; default 30)');
+  }
+  if (config.maxSellFracBps !== undefined && (typeof config.maxSellFracBps !== 'number' || !Number.isInteger(config.maxSellFracBps) || config.maxSellFracBps < 1 || config.maxSellFracBps > 10000)) {
+    errors.push('maxSellFracBps must be an integer between 1 and 10000 (bps of a holder\'s own buys; default 2000 = 20%)');
+  }
+  if (config.orSeriesMaxProgressBps !== undefined && (typeof config.orSeriesMaxProgressBps !== 'number' || !Number.isInteger(config.orSeriesMaxProgressBps) || config.orSeriesMaxProgressBps < 1 || config.orSeriesMaxProgressBps > 10000)) {
+    errors.push('orSeriesMaxProgressBps must be an integer between 1 and 10000 (bps; default 5000 = 50%)');
+  }
+  if (config.watchCreators !== undefined) {
+    if (!Array.isArray(config.watchCreators) || config.watchCreators.some((a) => !ethers.isAddress(String(a ?? '')))) {
+      errors.push('watchCreators must be an array of valid wallet addresses (OR-crew watch list)');
+    }
+  }
+  if (config.gbPatternSingleBuyer !== undefined && typeof config.gbPatternSingleBuyer !== 'boolean') {
+    errors.push('gbPatternSingleBuyer must be a boolean');
+  }
+  for (const field of ['gbPatternBuyEthMin', 'gbPatternBuyEthMax']) {
+    if (config[field] !== undefined) {
+      try {
+        if (ethers.parseEther(String(config[field])) <= 0n) errors.push(`${field} must be > 0`);
+      } catch {
+        errors.push(`${field} must be a valid ETH amount string`);
+      }
+    }
+  }
+  if (typeof config.minDistinctBuyers !== 'number' || !Number.isInteger(config.minDistinctBuyers) || config.minDistinctBuyers < 1) {
+    errors.push('minDistinctBuyers must be an integer >= 1');
+  }
+  if (typeof config.sniperWallet !== 'number' || !Number.isInteger(config.sniperWallet) || config.sniperWallet < 1 || config.sniperWallet > 20) {
+    errors.push('sniperWallet must be a wallet index 1..20');
+  }
+  if (typeof config.slippageBps !== 'number' || config.slippageBps < SLIPPAGE_BPS_MIN || config.slippageBps > SLIPPAGE_BPS_MAX) {
+    errors.push(`slippageBps must be between ${SLIPPAGE_BPS_MIN} and ${SLIPPAGE_BPS_MAX}`);
+  }
+  if (typeof config.gasReserveEth !== 'number' && typeof config.gasReserveEth !== 'string') {
+    errors.push('gasReserveEth must be an ETH amount >= 0');
+  } else {
+    try {
+      if (ethers.parseEther(String(config.gasReserveEth)) < 0n) errors.push('gasReserveEth must be >= 0');
+    } catch {
+      errors.push('gasReserveEth must be a valid ETH amount');
+    }
+  }
+  return errors;
+}
+
+/** Parse buyEth to wei; throws on invalid input. */
+export function buyWeiOf(config) {
+  return ethers.parseEther(String(config.buyEth));
+}
+
+/**
+ * Merge /api/feed items into the first-seen map.
+ * Feed items: {token, symbol, actor, kind, timestamp (seconds), txHash}.
+ * `seen` maps token (lowercase) -> {token, symbol, firstSeenMs, firstTxHash, missionId}.
+ * Only the earliest sighting per token is kept. Returns the new map.
+ */
+export function firstSeenFromFeed(feedItems, prevSeen = {}) {
+  const seen = { ...(prevSeen ?? {}) };
+  for (const item of feedItems ?? []) {
+    if (!item || typeof item.token !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(item.token)) continue;
+    const key = item.token.toLowerCase();
+    const tsMs = Number(item.timestamp ?? 0) * 1000;
+    if (!Number.isFinite(tsMs) || tsMs <= 0) continue;
+    if (!seen[key] || tsMs < seen[key].firstSeenMs) {
+      seen[key] = {
+        token: item.token,
+        symbol: item.symbol ?? null,
+        firstSeenMs: tsMs,
+        firstTxHash: item.txHash ?? null,
+        missionId: item.missionId ?? null,
+      };
+    }
+  }
+  return seen;
+}
+
+/** Drop first-seen entries older than `maxAgeMs` (they can never be candidates again). */
+export function pruneSeen(seen, nowMs, maxAgeMs) {
+  const out = {};
+  for (const [key, entry] of Object.entries(seen ?? {})) {
+    if (nowMs - entry.firstSeenMs <= maxAgeMs) out[key] = entry;
+  }
+  return out;
+}
+
+/** Distinct buyer addresses (lowercased) from feed 'buy' items for one token. */
+export function distinctBuyers(feedItems, token) {
+  const lower = String(token).toLowerCase();
+  const buyers = new Set();
+  for (const item of feedItems ?? []) {
+    if (item?.kind !== 'buy') continue;
+    if (String(item.token ?? '').toLowerCase() !== lower) continue;
+    if (typeof item.actor === 'string' && /^0x[0-9a-fA-F]{40}$/.test(item.actor)) {
+      buyers.add(item.actor.toLowerCase());
+    }
+  }
+  return buyers;
+}
+
+/** Distinct trader addresses (lowercased) from /api/missions/{token}/trades items. */
+export function distinctTraders(tradesItems, token) {
+  const lower = String(token).toLowerCase();
+  const traders = new Set();
+  for (const t of tradesItems ?? []) {
+    if (typeof t?.trader === 'string' && /^0x[0-9a-fA-F]{40}$/.test(t.trader)) {
+      traders.add(t.trader.toLowerCase());
+    }
+  }
+  return traders;
+}
+
+/**
+ * Is one token a buy candidate right now? Pure decision.
+ * `exclusions` is a Set of lowercased addresses never to snipe ($T0 + own GB tokens).
+ * `boughtTokens` is a Set of lowercased tokens already bought (one buy per
+ * token, ever — re-buying a token later defeats early entry).
+ * Returns { ok: true } or { ok: false, reason }.
+ */
+/**
+ * Largest single holder's share (bps) of the tokens sold so far, from a
+ * mission's trade list (user, 2026-11-11: no holder may own >=30% — a
+ * whale can dump on us before the 75% progress exit). Net per trader =
+ * buys - sells (tokenAmount, decimal strings); share = max net / total
+ * bought. Returns null when there are no buy trades (nothing to measure).
+ * NOTE: with only 2-3 buyers the largest holder is necessarily >=33%,
+ * so this check effectively requires a distributed early holder base
+ * (4+ buyers, none dominant) — that is the point: it selects tokens
+ * with genuine broad early interest.
+ */
+export function maxHolderShareBps({ trades }) {
+  const net = new Map();
+  let totalBought = 0;
+  for (const t of trades ?? []) {
+    const amount = Number.parseFloat(t?.tokenAmount ?? '0');
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    const trader = (t?.trader ?? '').toLowerCase();
+    if (!trader) continue;
+    if (t?.side === 'buy') {
+      totalBought += amount;
+      net.set(trader, (net.get(trader) ?? 0) + amount);
+    } else if (t?.side === 'sell') {
+      net.set(trader, (net.get(trader) ?? 0) - amount);
+    }
+  }
+  if (totalBought <= 0) return null;
+  let maxNet = 0;
+  for (const v of net.values()) if (v > maxNet) maxNet = v;
+  return Math.round((maxNet / totalBought) * 10000);
+}
+
+/**
+ * Newest trade timestamp (ms) on a token EXCLUDING our own buy trade
+ * (matched by txHash, case-insensitive). Trade timestamps from the API
+ * are in SECONDS. Returns 0 when there are no other trades (our buy was
+ * the only trade, or the list is empty) — the caller treats 0 as "no
+ * activity after us". Returns null when the trade list itself is missing
+ * (lookup failed — the no-trade rule must be skipped, not fired blind).
+ */
+export function lastTradeMsExcludingBuy({ trades, buyTx }) {
+  if (!Array.isArray(trades)) return null;
+  const buy = String(buyTx ?? '').toLowerCase();
+  let maxMs = 0;
+  for (const t of trades) {
+    if (buy && String(t?.txHash ?? '').toLowerCase() === buy) continue;
+    const tsMs = Number(t?.timestamp ?? 0) * 1000;
+    if (Number.isFinite(tsMs) && tsMs > maxMs) maxMs = tsMs;
+  }
+  return maxMs;
+}
+
+/**
+ * Largest sell fraction (bps) among SIGNIFICANT holders, from a mission's
+ * trade list (user, 2026-11-12: "if a holder has already sold more than
+ * 15-25%, don't enter"). A holder's sell fraction = tokens sold / tokens
+ * bought. Only holders whose bought share is >= minBoughtShareBps
+ * (default 1000 = 10% of all tokens bought) count — a dust wallet selling
+ * 100% of a tiny bag is noise, not a signal. Returns { worstBps, trader }
+ * for the worst significant holder, or null when there are no buy trades
+ * or no significant holders. Analysis (2026-11-12, 8 sniped tokens +
+ * BERRY): entry-time sell fractions are binary — 0% (DON, CLO, DURIAN)
+ * or 100% (JLT, TZROP, PDA, OIYM, COMIC) — so any threshold in the
+ * user's 15-25% range behaves identically on current data; 20% (the
+ * midpoint) is used. The rule would have BLOCKED the 5 tokens whose
+ * dominant early holder had already fully exited (3 of them later died
+ * and were no-trade-exited at -0.001 ETH each) and ALLOWED both winners
+ * (DON, CLO) + DURIAN. NOTE: the user's own guard wallet (0x004218a3…)
+ * is the most frequent early flipper — it buys early and exits fast,
+ * which is exactly what this rule detects per-token. Tagging is
+ * informational only, NEVER a cross-token blacklist (a wallet dumping
+ * token A says nothing about token B, and the guard wallet is ours).
+ */
+export function maxSellFracBps({ trades, minBoughtShareBps = 1000 }) {
+  const per = new Map();
+  let totalBought = 0;
+  for (const t of trades ?? []) {
+    const amount = Number.parseFloat(t?.tokenAmount ?? '0');
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    const trader = (t?.trader ?? '').toLowerCase();
+    if (!trader) continue;
+    const e = per.get(trader) ?? { bought: 0, sold: 0 };
+    if (t?.side === 'buy') { e.bought += amount; totalBought += amount; }
+    else if (t?.side === 'sell') { e.sold += amount; }
+    per.set(trader, e);
+  }
+  if (totalBought <= 0) return null;
+  let worst = null;
+  for (const [trader, e] of per) {
+    if (e.bought <= 0) continue;
+    const boughtShareBps = Math.round((e.bought / totalBought) * 10000);
+    if (boughtShareBps < minBoughtShareBps) continue;
+    const sellFracBps = Math.round((e.sold / e.bought) * 10000);
+    if (worst === null || sellFracBps > worst.worstBps) worst = { worstBps: sellFracBps, trader };
+  }
+  return worst;
+}
+
+/**
+ * GB-pattern check for a SINGLE-buyer token (user, 2026-11-12: disrupt
+ * other crews' GBs with the early sniper — their scheduled backer buys
+ * become our exit liquidity, while our 0.05 buy compresses their timeline
+ * and threatens their 60-min holds). A token matches when exactly ONE
+ * distinct buyer has bought, and that buyer's total bought native amount
+ * is within [minEthWei, maxEthWei] (GB slot-0 size, default 0.01-0.05
+ * ETH). Returns { buyer, boughtNativeWei } or null. The caller must also
+ * verify buyer !== creator (a creator buying their own token is not a
+ * GB) and apply the normal holder-sell check. A GB token in its first
+ * 10 min has only its slot-0 buyer, so it can never pass the normal
+ * minDistinctBuyers: 2 filter — this is the deliberate bypass for it.
+ * Downside is capped by the 30-min no-trade exit (~-0.001 ETH if the
+ * crew never follows).
+ */
+export function gbPatternBuy({ trades, minEthWei, maxEthWei }) {
+  const per = new Map();
+  for (const t of trades ?? []) {
+    if (t?.side !== 'buy') continue;
+    const trader = (t?.trader ?? '').toLowerCase();
+    if (!trader) continue;
+    let native;
+    try {
+      native = ethers.parseEther(String(t?.nativeAmount ?? '0'));
+    } catch {
+      continue;
+    }
+    const e = per.get(trader) ?? { boughtNativeWei: 0n, buys: 0 };
+    e.boughtNativeWei += native;
+    e.buys += 1;
+    per.set(trader, e);
+  }
+  if (per.size !== 1) return null;
+  const [[buyer, e]] = [...per.entries()];
+  if (e.boughtNativeWei < BigInt(minEthWei) || e.boughtNativeWei > BigInt(maxEthWei)) return null;
+  return { buyer, boughtNativeWei: e.boughtNativeWei };
+}
+
+/**
+ * OR-series detector (user, 2026-11-12: "token dengan kode OR itu sering
+ * muncul dan selalu profit... kayanya orang GB soalnya tiker awar sealu OR
+ * lalu angka"). Tickers like OR1897672 / OR1966182: a GB crew's series.
+ * Evidence: OR tokens fill ~7/40 recent feed items; OR1897672's creator
+ * (0x3E69…) bought 0.054 ETH of OR1966182 within ~4 min of its creation;
+ * a recurring 0.011 ETH scout buy appears in both; OR1897672 returned
+ * +0.104 ETH (3x) for us, OR1966182 hit 53% progress ~4 min after
+ * creation. The series climbs fast and has reliable follow-on buying —
+ * the exact profile the 75% progress exit wants.
+ */
+export function isOrSeriesSymbol(symbol) {
+  return /^OR\d+$/i.test(String(symbol ?? '').trim());
+}
+
+/**
+ * Progress cap (bps) for a candidate: OR-series tokens get the higher
+ * orSeriesMaxProgressBps (default 5000 = 50%) because they climb fast —
+ * by the time a 1-min scan sees one it may already be at 30-50%. Curve
+ * math (verified): entry 40% -> 75% exit = 1.29x; entry 50% -> 75% =
+ * 1.12x, and if it stalls the 30-min no-trade exit caps the loss at
+ * ~-0.001 ETH. All other filters still apply.
+ */
+export function maxProgressBpsFor({ symbol, config, crew }) {
+  if (crew || isOrSeriesSymbol(symbol)) return config.orSeriesMaxProgressBps ?? 5000;
+  return config.maxProgressBps ?? 3000;
+}
+
+/**
+ * OR-crew wallet watch (user, 2026-11-12: three wallets "yang punya /
+ * sering buat token" with the OR ticker — 0x6b32… (#1), 0x1865… (#2),
+ * 0x359c… (#3)). Verified live: #2 created OR1971531 (our +0.108 ETH win)
+ * AND OR1806567 (already graduated); #1/#3 did not appear in the small
+ * feed window checked, but the user verified them herself — the watch
+ * itself confirms or denies them as their tokens appear, at zero cost
+ * when it never fires. A token counts as crew when its symbol is
+ * OR-series OR any early trader / feed actor is a watched wallet — so we
+ * still catch their tokens if they change tickers, and we catch them via
+ * their cross-buys, not just their creations.
+ */
+export function isWatchedCreator(address, watchCreators = []) {
+  const a = String(address ?? '').toLowerCase();
+  if (!a) return false;
+  return (watchCreators ?? []).some((w) => String(w ?? '').toLowerCase() === a);
+}
+
+export function isCrewToken({ symbol, trades, feedItems, token, watchCreators }) {
+  if (isOrSeriesSymbol(symbol)) return true;
+  const list = watchCreators ?? [];
+  if (list.length === 0) return false;
+  for (const t of trades ?? []) if (isWatchedCreator(t?.trader, list)) return true;
+  const tok = String(token ?? '').toLowerCase();
+  for (const i of feedItems ?? []) {
+    if (String(i?.token ?? '').toLowerCase() !== tok) continue;
+    if (isWatchedCreator(i?.actor, list)) return true;
+  }
+  return false;
+}
+
+export function isCandidate({ token, firstSeenMs, progressBps, distinctBuyerCount, nowMs, config, exclusions, boughtTokens, buysTodayCount }) {
+  const key = String(token).toLowerCase();
+  if (exclusions?.has(key)) return { ok: false, reason: 'excluded (own token or $T0)' };
+  if (boughtTokens?.has(key)) return { ok: false, reason: 'already bought (one buy per token, ever)' };
+  const maxBuys = config.maxBuysPerDayUtc ?? null;
+  if (maxBuys !== null && (buysTodayCount ?? 0) >= maxBuys) {
+    return { ok: false, reason: `daily buy cap reached (${buysTodayCount}/${maxBuys})` };
+  }
+  const ageMs = nowMs - firstSeenMs;
+  if (ageMs < 0) return { ok: false, reason: 'first-seen time is in the future (clock skew)' };
+  if (ageMs > (config.maxAgeMin ?? 10) * 60000) {
+    return { ok: false, reason: `too old: first seen ${Math.round(ageMs / 60000)} min ago (max ${config.maxAgeMin} min)` };
+  }
+  if (progressBps === null || progressBps === undefined) return { ok: false, reason: 'no on-chain progress (check failed)' };
+  if (Number(progressBps) >= (config.maxProgressBps ?? 2000)) {
+    return { ok: false, reason: `progress ${Number(progressBps)} bps >= max ${config.maxProgressBps} bps` };
+  }
+  if ((distinctBuyerCount ?? 0) < (config.minDistinctBuyers ?? 2)) {
+    return { ok: false, reason: `only ${distinctBuyerCount ?? 0} distinct buyers (min ${config.minDistinctBuyers})` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Rank candidates from the first-seen map. `progressByToken` maps
+ * token (lowercase) -> progressBps (BigInt/number, or null on check failure).
+ * `buyersByToken` maps token (lowercase) -> distinct buyer count.
+ * Returns candidates sorted by first-seen time (oldest first = earliest entry).
+ */
+export function selectCandidates({ seen, progressByToken, buyersByToken, nowMs, config, exclusions, boughtTokens, buysTodayCount }) {
+  const out = [];
+  for (const [key, entry] of Object.entries(seen ?? {})) {
+    const check = isCandidate({
+      token: key,
+      firstSeenMs: entry.firstSeenMs,
+      progressBps: progressByToken?.[key] ?? null,
+      distinctBuyerCount: buyersByToken?.[key] ?? 0,
+      nowMs,
+      config,
+      exclusions,
+      boughtTokens,
+      buysTodayCount: (buysTodayCount ?? 0) + out.length,
+    });
+    if (check.ok) out.push({ token: entry.token, symbol: entry.symbol, firstSeenMs: entry.firstSeenMs, progressBps: Number(progressByToken[key]) });
+  }
+  out.sort((a, b) => a.firstSeenMs - b.firstSeenMs);
+  return out;
+}
+
+/**
+ * Exit actions due for one open sniped position at `nowMs`.
+ * Position shape: { token, boughtAtMs, graduatedAtMs|null, soldBps (0|5000|10000), status,
+ *   buyEthWei, buyGasWei, sells }.
+ * `opts.currentValueWei` (BigInt|null) is the current sell value of the
+ * position's FULL remaining token balance — quoteSell while on the curve,
+ * reserves quote once graduated (computed by the runner; null = quote
+ * failed, profit checks skipped, time exits still evaluated).
+ * `opts.takeProfitBps / takeProfitFractionBps / stopLossBps` override the
+ * PROFIT_EXITS defaults.
+ * Returns [{type, fractionBps, reason}] — fractionBps is of the CURRENT
+ * token balance. Order matters: cut-loss (not graduated, >4h) is checked
+ * before the graduation schedule; force-sell caps the hold at graduation+6h.
+ * Progress exit (user, 2026-11-11 — sniper v2): sell 100% on the curve
+ * once progress reaches opts.progressExitBps (default 7500 = 75%).
+ * `opts.progressBps` carries the current on-chain progress.
+ * Profit-first (user, 2026-11-11 21:45 WIB): take-profit sells
+ * takeProfitFractionBps of the remainder once value is +takeProfitBps
+ * above buy cost (gated on soldBps === 0, so it never re-fires on the
+ * same threshold); stop-loss sells 100% of the remainder once value is
+ * -stopLossBps below the REMAINING cost basis. Both also guard a
+ * graduated position waiting out its remaining 50% (stop-loss only — the
+ * liftoff half-sell already took the first 50%).
+ */
+export function exitActionsFor(position, nowMs, graduated, opts = {}) {
+  if (!position || position.status !== 'open') return [];
+  const soldBps = position.soldBps ?? 0;
+  if (soldBps >= 10000) return [];
+  const boughtAtMs = position.boughtAtMs;
+  const graduatedAtMs = position.graduatedAtMs ?? null;
+  const takeProfitBps = opts.takeProfitBps ?? PROFIT_EXITS.takeProfitBps;
+  const takeProfitFractionBps = opts.takeProfitFractionBps ?? PROFIT_EXITS.takeProfitFractionBps;
+  const stopLossBps = opts.stopLossBps ?? PROFIT_EXITS.stopLossBps;
+  const currentValueWei = opts.currentValueWei ?? null;
+  const progressExitBps = opts.progressExitBps ?? 7500;
+  const progressBps = opts.progressBps ?? null;
+  const noTradeExitMin = opts.noTradeExitMin ?? EXIT.noTradeExitMin;
+  // opts.lastTradeMs: newest trade timestamp (ms) excluding our own buy;
+  // undefined = trade lookup failed (rule skipped this scan); 0 = no other
+  // trades at all. The runner computes it via lastTradeMsExcludingBuy.
+  const lastTradeMs = opts.lastTradeMs;
+
+  // Cost basis of the REMAINING position (buyEth + buy gas, pro-rated by
+  // what is still held). For an untouched position this is the full cost.
+  const buyCostWei = positionPnl(position).buyCostWei;
+  const remainingCostWei = (buyCostWei * BigInt(10000 - soldBps)) / 10000n;
+  const valueBpsOf = (valueWei, costWei) =>
+    costWei > 0n ? Number((valueWei * 10000n) / costWei) : 0;
+  const stopLossHit =
+    currentValueWei !== null &&
+    currentValueWei * 10000n <= remainingCostWei * BigInt(10000 - stopLossBps);
+
+  if (!graduated) {
+    if (nowMs >= boughtAtMs + EXIT.cutLossAfterMin * 60000) {
+      return [{ type: 'cut-loss-curve', fractionBps: 10000, reason: `not graduated ${EXIT.cutLossAfterMin / 60}h after buy — selling back on the curve` }];
+    }
+    // No-trade exit (user, 2026-11-12: sniper max 30 min — if no
+    // transactions after our buy, sell right away; fee loss is fine,
+    // getting stuck is not). Fires on the curve regardless of P&L.
+    // A token that graduated had buys after ours, so lastTradeMs >
+    // boughtAtMs there and this rule naturally never fires on it.
+    if (
+      lastTradeMs !== undefined &&
+      nowMs >= boughtAtMs + noTradeExitMin * 60000 &&
+      lastTradeMs <= boughtAtMs
+    ) {
+      return [{ type: 'no-trade-curve', fractionBps: 10000, reason: `no trades since buy for ${noTradeExitMin} min — selling 100% back on the curve (dead token, exit rather than hold)` }];
+    }
+    // Anomaly exit (user, 2026-11-12: if a holder dumps, sell out
+    // immediately — fee loss is fine, getting stuck is not). Fires on the
+    // curve regardless of P&L when a significant holder's sell fraction
+    // (from maxSellFracBps, computed by the runner from trade history)
+    // exceeds maxSellFracBps. opts.worstSellFracBps undefined = not
+    // checked this scan (trade lookup failed) — the rule is skipped.
+    const maxSellFracBps = opts.maxSellFracBps ?? 2000;
+    const worstSellFracBps = opts.worstSellFracBps;
+    if (
+      worstSellFracBps !== undefined &&
+      worstSellFracBps !== null &&
+      worstSellFracBps > maxSellFracBps
+    ) {
+      return [{ type: 'anomaly-sell-curve', fractionBps: 10000, reason: `anomaly: a significant holder already sold ${worstSellFracBps / 100}% of their buys (max ${maxSellFracBps / 100}%) — selling 100% back on the curve immediately` }];
+    }
+    // exit at 75-80%): sell 100% of the remainder on the curve once
+    // progress reaches progressExitBps. Fires regardless of soldBps
+    // (it sells whatever is left after an earlier take-profit).
+    if (progressBps !== null && progressBps >= progressExitBps) {
+      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= exit ${progressExitBps} bps — selling 100% back on the curve` }];
+    }
+    if (currentValueWei !== null) {
+      if (stopLossHit) {
+        return [{ type: 'stop-loss-curve', fractionBps: 10000, reason: `stop-loss: sell value ${ethers.formatEther(currentValueWei)} ETH is ${10000 - valueBpsOf(currentValueWei, remainingCostWei)} bps below remaining cost ${ethers.formatEther(remainingCostWei)} ETH — selling 100% back on the curve` }];
+      }
+      if (soldBps === 0 && currentValueWei * 10000n >= buyCostWei * BigInt(10000 + takeProfitBps)) {
+        return [{ type: 'take-profit-curve', fractionBps: takeProfitFractionBps, reason: `take-profit: sell value ${ethers.formatEther(currentValueWei)} ETH is +${takeProfitBps / 100}% vs buy cost ${ethers.formatEther(buyCostWei)} ETH — selling ${takeProfitFractionBps / 100}% on the curve` }];
+      }
+    }
+    return [];
+  }
+
+  // Graduated: the clock starts at graduatedAtMs (first observed graduation).
+  const gradMs = graduatedAtMs ?? nowMs;
+  if (soldBps === 0) {
+    return [{ type: 'sell-half-router', fractionBps: 5000, reason: 'graduated — selling first 50% via router' }];
+  }
+  if (soldBps === 5000) {
+    if (nowMs >= gradMs + EXIT.maxHoldAfterLiftoffMin * 60000) {
+      return [{ type: 'force-sell-router', fractionBps: 10000, reason: `graduation+${EXIT.maxHoldAfterLiftoffMin / 60}h max hold reached — force-selling remainder` }];
+    }
+    if (nowMs >= gradMs + EXIT.remainingSellDelayMin * 60000) {
+      return [{ type: 'sell-rest-router', fractionBps: 10000, reason: `graduation+${EXIT.remainingSellDelayMin / 60}h — selling remaining 50% via router` }];
+    }
+    // Waiting window: stop-loss still guards the remainder.
+    if (stopLossHit) {
+      return [{ type: 'stop-loss-router', fractionBps: 10000, reason: `stop-loss: sell value ${ethers.formatEther(currentValueWei)} ETH is ${10000 - valueBpsOf(currentValueWei, remainingCostWei)} bps below remaining cost ${ethers.formatEther(remainingCostWei)} ETH — selling 100% via router` }];
+    }
+  }
+  return [];
+}
+
+/**
+ * P&L for one closed (or partially sold) position.
+ * Position: { buyEthWei, buyGasWei, sells: [{ nativeOutWei, gasWei }] }.
+ * All amounts are wei strings/BigInts. Returns BigInts + formatted ETH.
+ */
+export function positionPnl(position) {
+  const buyCostWei = BigInt(position.buyEthWei ?? '0') + BigInt(position.buyGasWei ?? '0');
+  let receivedWei = 0n;
+  let sellGasWei = 0n;
+  for (const s of position.sells ?? []) {
+    receivedWei += BigInt(s.nativeOutWei ?? '0');
+    sellGasWei += BigInt(s.gasWei ?? '0');
+  }
+  const netWei = receivedWei - sellGasWei - buyCostWei;
+  return {
+    buyCostWei,
+    receivedWei,
+    sellGasWei,
+    netWei,
+    netEth: ethers.formatEther(netWei),
+  };
+}
+
+/** Aggregate P&L across positions. */
+export function summarizePnl(positions) {
+  let spentWei = 0n;
+  let receivedWei = 0n;
+  let netWei = 0n;
+  let open = 0;
+  let closed = 0;
+  for (const p of positions ?? []) {
+    const pnl = positionPnl(p);
+    spentWei += pnl.buyCostWei;
+    receivedWei += pnl.receivedWei;
+    netWei += pnl.netWei;
+    if (p.status === 'open') open += 1;
+    else closed += 1;
+  }
+  return { spentWei, receivedWei, netWei, netEth: ethers.formatEther(netWei), open, closed, count: (positions ?? []).length };
+}
+
+/**
+ * Realized net P&L (wei) of sniper positions BOUGHT today (UTC), counting
+ * only CLOSED positions (status !== 'open'). Open positions are unrealized
+ * and never count toward the daily loss limit.
+ */
+export function dailyRealizedNetWei({ positions, nowMs = Date.now() } = {}) {
+  const day = todayUtc(new Date(nowMs));
+  let net = 0n;
+  for (const p of positions ?? []) {
+    if (p.status === 'open') continue;
+    if (todayUtc(new Date(p.boughtAtMs ?? 0)) !== day) continue;
+    net += positionPnl(p).netWei;
+  }
+  return net;
+}
+
+/**
+ * Daily loss guard (user, 2026-11-11: max 5% loss/day on the sniper wallet).
+ * limitWei = walletBalanceWei * maxDailyLossBps / 10000 (default 500 bps).
+ * Returns { reached, limitWei, realizedNetWei }.
+ * reached when today's realized net <= -limitWei. Exits are never blocked —
+ * only new buys stop.
+ */
+export function dailyLossLimitReached({ positions, walletBalanceWei, maxDailyLossBps = 500, nowMs = Date.now() } = {}) {
+  const limitWei = (BigInt(walletBalanceWei ?? '0') * BigInt(maxDailyLossBps ?? 500)) / 10000n;
+  const realizedNetWei = dailyRealizedNetWei({ positions, nowMs });
+  return { reached: realizedNetWei <= -limitWei, limitWei, realizedNetWei };
+}
+
+/**
+ * Points estimate for ONE sniped mission IF it liftoffs, at buyEth.
+ * crew +150 is UNVERIFIED for outside (non-GB) missions — flagged here
+ * so callers never present it as certain. Fuel (buyEth * 1000) is certain
+ * (buy + hold 60 min, LIFO; buys >= 0.0005 ETH).
+ */
+export function estimateSniperPoints(buyEth) {
+  const fuel = Math.floor(Number(buyEth) * 1000);
+  return { crew: 150, crewUnverified: true, fuel, total: 150 + fuel };
+}
+
+/** Fresh daily state for the sniper (UTC day). `seen` persists across days. */
+export function freshSniperState(date = new Date()) {
+  return { version: 1, dateUtc: todayUtc(date), buysToday: 0, lastSniperWalletIndex: null, seen: {}, positions: [] };
+}
+
+export function sniperStateFor(state, date = new Date()) {
+  if (!state || typeof state !== 'object') return freshSniperState(date);
+  if (state.dateUtc !== todayUtc(date)) {
+    return { ...freshSniperState(date), lastSniperWalletIndex: state.lastSniperWalletIndex ?? null, seen: state.seen ?? {}, positions: state.positions ?? [] };
+  }
+  return {
+    version: state.version ?? 1,
+    dateUtc: state.dateUtc,
+    buysToday: state.buysToday ?? 0,
+    lastSniperWalletIndex: state.lastSniperWalletIndex ?? null,
+    seen: state.seen ?? {},
+    positions: state.positions ?? [],
+  };
+}
+
+/** Own-GB token addresses (lowercased) to exclude from sniping. */
+export function ownTokenExclusions(gbState, gbQueue) {
+  const out = new Set([T0_TOKEN.toLowerCase()]);
+  for (const m of gbState?.missions ?? []) {
+    if (typeof m?.token === 'string') out.add(m.token.toLowerCase());
+  }
+  const queue = gbQueue?.queue ?? (Array.isArray(gbQueue) ? gbQueue : []);
+  for (const d of queue) {
+    if (typeof d?.token === 'string') out.add(d.token.toLowerCase());
+  }
+  return out;
+}

@@ -1,0 +1,1 @@
+{"enabled":true,"gasReserveEth":"0.001","minNewFundsEth":"0.05","note":"Auto-bridge new Sepolia funds per wallet to Base Sepolia. Approved by user 2026-11-11: check every 15 min, bridge pending >= 0.05 ETH, keep 0.001 ETH Sepolia reserve per wallet. Set enabled:false to stop auto-bridging (dry-run reports only)."}

@@ -1,0 +1,370 @@
+// Offline unit tests for the sniper profit-first exits (user decision,
+// 2026-11-11 21:45 WIB: sniper is for profit; points come from GB).
+// No network. Run: npm test.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ethers } from 'ethers';
+import { exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+
+const NOW = new Date('2026-11-11T15:00:00Z').getTime();
+const eth = (s) => ethers.parseEther(s);
+const HOUR = 3600000;
+
+// Open position, bought 0.01 ETH + 0 gas 30 min ago, nothing sold yet.
+const pos = (over = {}) => ({
+  token: '0x0000000000000000000000000000000000000001',
+  boughtAtMs: NOW - 30 * 60000,
+  graduatedAtMs: null,
+  soldBps: 0,
+  status: 'open',
+  buyEthWei: eth('0.01').toString(),
+  buyGasWei: eth('0').toString(),
+  sells: [],
+  ...over,
+});
+const types = (actions) => actions.map((a) => a.type);
+
+test('take-profit triggers at exactly +50% on the curve', () => {
+  const actions = exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.015') });
+  assert.deepEqual(types(actions), ['take-profit-curve']);
+  assert.equal(actions[0].fractionBps, 5000);
+});
+
+test('take-profit triggers above +50%', () => {
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.02') })), ['take-profit-curve']);
+});
+
+test('take-profit does not trigger below +50%', () => {
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.0149') }), []);
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.011') }), []);
+});
+
+test('take-profit does not re-fire after 50% already sold', () => {
+  // Remaining half is worth +50% vs its remaining cost (0.0075 vs 0.005),
+  // but soldBps is 5000 — the take-profit already fired once.
+  const actions = exitActionsFor(pos({ soldBps: 5000 }), NOW, false, { currentValueWei: eth('0.0075') });
+  assert.deepEqual(actions, []);
+});
+
+test('stop-loss triggers at exactly -30% on the curve', () => {
+  const actions = exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.007') });
+  assert.deepEqual(types(actions), ['stop-loss-curve']);
+  assert.equal(actions[0].fractionBps, 10000);
+});
+
+test('stop-loss triggers below -30%', () => {
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.005') })), ['stop-loss-curve']);
+});
+
+test('stop-loss does not trigger above -30%', () => {
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.0071') }), []);
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { currentValueWei: eth('0.009') }), []);
+});
+
+test('no value quote means no profit exits (time exits still evaluated)', () => {
+  assert.deepEqual(exitActionsFor(pos(), NOW, false), []);
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { currentValueWei: null }), []);
+});
+
+test('cut-loss beats stop-loss past 4h', () => {
+  const old = pos({ boughtAtMs: NOW - 5 * HOUR });
+  assert.deepEqual(types(exitActionsFor(old, NOW, false, { currentValueWei: eth('0.005') })), ['cut-loss-curve']);
+});
+
+test('4h cut-loss unchanged without a value quote', () => {
+  const old = pos({ boughtAtMs: NOW - 5 * HOUR });
+  assert.deepEqual(types(exitActionsFor(old, NOW, false)), ['cut-loss-curve']);
+  const fresh = pos({ boughtAtMs: NOW - 3 * HOUR });
+  assert.deepEqual(exitActionsFor(fresh, NOW, false), []);
+});
+
+test('liftoff exits unchanged: half at graduation, rest at +2h, force at +6h', () => {
+  // Sold 0, graduated just now -> sell half via router (even at +50% value:
+  // the liftoff half-sell takes precedence over take-profit).
+  const justGrad = pos({ graduatedAtMs: NOW });
+  assert.deepEqual(types(exitActionsFor(justGrad, NOW, true, { currentValueWei: eth('0.02') })), ['sell-half-router']);
+  // Sold half, 1h after graduation -> waiting window, no action.
+  const waiting = pos({ soldBps: 5000, graduatedAtMs: NOW - 1 * HOUR });
+  assert.deepEqual(exitActionsFor(waiting, NOW, true), []);
+  // Sold half, 2h after graduation -> sell rest.
+  const due = pos({ soldBps: 5000, graduatedAtMs: NOW - 121 * 60000 });
+  assert.deepEqual(types(exitActionsFor(due, NOW, true)), ['sell-rest-router']);
+  // Sold half, 6h after graduation -> force-sell.
+  const forced = pos({ soldBps: 5000, graduatedAtMs: NOW - 361 * 60000 });
+  assert.deepEqual(types(exitActionsFor(forced, NOW, true)), ['force-sell-router']);
+});
+
+test('stop-loss fires on a graduated position in the waiting window', () => {
+  // Remaining half cost 0.005 ETH; value 0.0035 = exactly -30%.
+  const waiting = pos({ soldBps: 5000, graduatedAtMs: NOW - 1 * HOUR });
+  const actions = exitActionsFor(waiting, NOW, true, { currentValueWei: eth('0.0035') });
+  assert.deepEqual(types(actions), ['stop-loss-router']);
+  assert.equal(actions[0].fractionBps, 10000);
+});
+
+test('stop-loss does not fire on a graduated position above -30%', () => {
+  const waiting = pos({ soldBps: 5000, graduatedAtMs: NOW - 1 * HOUR });
+  assert.deepEqual(exitActionsFor(waiting, NOW, true, { currentValueWei: eth('0.0036') }), []);
+});
+
+test('validateSniperConfig accepts the new fields, rejects out-of-range', () => {
+  const base = {
+    enabled: true,
+    buyEth: '0.01',
+    maxBuysPerDayUtc: 3,
+    maxProgressBps: 5000,
+    maxAgeMin: 10,
+    minDistinctBuyers: 2,
+    sniperWallet: 1,
+    slippageBps: 100,
+    gasReserveEth: '0.002',
+    maxDailyLossBps: 500,
+    takeProfitBps: 5000,
+    takeProfitFractionBps: 5000,
+    stopLossBps: 3000,
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  for (const field of ['takeProfitBps', 'takeProfitFractionBps', 'stopLossBps']) {
+    assert.ok(validateSniperConfig({ ...base, [field]: 0 }).length > 0, `${field}=0 rejected`);
+    assert.ok(validateSniperConfig({ ...base, [field]: 10001 }).length > 0, `${field}=10001 rejected`);
+    assert.ok(validateSniperConfig({ ...base, [field]: '5000' }).length > 0, `${field} as string rejected`);
+  }
+});
+
+test('sniper wallet rotates round-robin across all funded wallets (full cycle)', () => {
+  const funded = [1, 2, 3, 4, 5];
+  assert.equal(nextSniperWalletIndex({ lastIndex: null, fundedIndices: funded }), 1);
+  assert.equal(nextSniperWalletIndex({ lastIndex: 1, fundedIndices: funded }), 2);
+  assert.equal(nextSniperWalletIndex({ lastIndex: 5, fundedIndices: funded }), 1);
+  assert.equal(nextSniperWalletIndex({ lastIndex: 3, fundedIndices: [1, 2, 4, 5] }), 4);
+  assert.equal(nextSniperWalletIndex({ lastIndex: null, fundedIndices: [] }), null);
+  // Full 20-cycle: successive picks cover every wallet exactly once.
+  const all20 = Array.from({ length: 20 }, (_, i) => i + 1);
+  let last = null;
+  const seen = [];
+  for (let k = 0; k < 20; k++) {
+    const pick = nextSniperWalletIndex({ lastIndex: last, fundedIndices: all20 });
+    seen.push(pick);
+    last = pick;
+  }
+  assert.deepEqual(seen, all20);
+});
+
+test('sniper state preserves the rotation anchor across the UTC day rollover', () => {
+  const today = new Date('2026-11-11T15:00:00Z');
+  const state = { ...freshSniperState(today), lastSniperWalletIndex: 7, buysToday: 2 };
+  const rolled = sniperStateFor(state, new Date('2026-11-12T00:05:00Z'));
+  assert.equal(rolled.lastSniperWalletIndex, 7);
+  assert.equal(rolled.buysToday, 0);
+  const sameDay = sniperStateFor(state, today);
+  assert.equal(sameDay.lastSniperWalletIndex, 7);
+  assert.equal(sameDay.buysToday, 2);
+});
+
+// OR-series (user 2026-11-12: OR + digits = a GB crew's series, often
+// profitable — verified: OR1897672 +0.104 ETH for us, OR1966182 hit 53%
+// in ~4 min, creator cross-buying + recurring 0.011 ETH scout buys).
+test('isOrSeriesSymbol: OR + digits only', () => {
+  assert.equal(isOrSeriesSymbol('OR1897672'), true);
+  assert.equal(isOrSeriesSymbol('or1966182'), true);
+  assert.equal(isOrSeriesSymbol('OR1'), true);
+  assert.equal(isOrSeriesSymbol('ORBCO27'), false);
+  assert.equal(isOrSeriesSymbol('OR'), false);
+  assert.equal(isOrSeriesSymbol('OR1897672A'), false);
+  assert.equal(isOrSeriesSymbol('MUSE'), false);
+  assert.equal(isOrSeriesSymbol(null), false);
+  assert.equal(isOrSeriesSymbol(''), false);
+});
+
+test('maxProgressBpsFor: OR-series gets the higher cap, others the normal cap', () => {
+  assert.equal(maxProgressBpsFor({ symbol: 'OR1897672', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 } }), 5000);
+  assert.equal(maxProgressBpsFor({ symbol: 'MUSE', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 } }), 3000);
+  assert.equal(maxProgressBpsFor({ symbol: 'OR1966182', config: {} }), 5000);
+  assert.equal(maxProgressBpsFor({ symbol: 'DURIAN', config: {} }), 3000);
+  assert.equal(maxProgressBpsFor({ symbol: 'PLAIN', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 }, crew: true }), 5000);
+  assert.equal(maxProgressBpsFor({ symbol: 'PLAIN', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 }, crew: false }), 3000);
+});
+
+// OR-crew wallet watch (user 2026-11-12: 3 wallets that own / often create
+// OR-ticker tokens; #2 verified twice: OR1971531 + OR1806567).
+const CREW = ['0x6b32E432c8fa93aCC7157643caB5a2B71169c442', '0x1865686544079c328A41dDaC3DFA393429DC2d74', '0x359cbca5652B81fA554AF07D198f253dd5819792'];
+
+test('isWatchedCreator: case-insensitive, null-safe', () => {
+  assert.equal(isWatchedCreator('0x1865686544079c328a41ddac3dfa393429dc2d74', CREW), true);
+  assert.equal(isWatchedCreator('0X6B32E432C8FA93ACC7157643CAB5A2B71169C442', CREW), true);
+  assert.equal(isWatchedCreator('0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A', CREW), false);
+  assert.equal(isWatchedCreator(null, CREW), false);
+  assert.equal(isWatchedCreator('0x1865686544079c328A41dDaC3DFA393429DC2d74', []), false);
+});
+
+test('isCrewToken: OR symbol, watched trader, watched feed actor all count', () => {
+  const tok = '0x' + 'a'.repeat(40);
+  assert.equal(isCrewToken({ symbol: 'OR1971531', trades: [], feedItems: [], token: tok, watchCreators: CREW }), true);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [{ trader: CREW[1] }], feedItems: [], token: tok, watchCreators: CREW }), true);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [{ token: tok, actor: CREW[2] }], token: tok, watchCreators: CREW }), true);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [{ trader: '0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A' }], feedItems: [], token: tok, watchCreators: CREW }), false);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [{ token: tok, actor: CREW[0] }], token: '0x' + 'b'.repeat(40), watchCreators: CREW }), false);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [], token: tok, watchCreators: [] }), false);
+});
+
+test('max holder share: even split passes, whale fails, sells reduce net', () => {
+  const trade = (trader, side, amount) => ({ trader, side, tokenAmount: String(amount) });
+  // 4 buyers, 25% each -> 2500 bps.
+  const even = [trade('0xa', 'buy', 100), trade('0xb', 'buy', 100), trade('0xc', 'buy', 100), trade('0xd', 'buy', 100)];
+  assert.equal(maxHolderShareBps({ trades: even }), 2500);
+  // BERRY case: one wallet 61.45% -> 6145 bps.
+  const berry = [trade('0x9e1b', 'buy', 177340567), trade('0x9e1b', 'buy', 68365677), trade('0x0042', 'buy', 154144444)];
+  assert.equal(maxHolderShareBps({ trades: berry }), 6145);
+  // Sells reduce the whale's net: whale buys 90, sells 80 -> net 10 of 100 -> 1000 bps.
+  const dumped = [trade('0xa', 'buy', 90), trade('0xa', 'sell', 80), trade('0xb', 'buy', 10)];
+  assert.equal(maxHolderShareBps({ trades: dumped }), 1000);
+  assert.equal(maxHolderShareBps({ trades: [] }), null);
+  assert.equal(maxHolderShareBps({ trades: null }), null);
+});
+
+test('progress exit sells 100% on the curve at >=75% progress (sniper v2)', () => {
+  const opts = { currentValueWei: eth('0.011'), progressBps: 7500, progressExitBps: 7500 };
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, false, opts)), ['progress-exit-curve']);
+  assert.equal(exitActionsFor(pos(), NOW, false, opts)[0].fractionBps, 10000);
+  // Below the exit line: no progress exit (value +10% is below take-profit).
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { ...opts, progressBps: 7499 }), []);
+  // Fires on the remainder after a take-profit half-sell.
+  assert.deepEqual(types(exitActionsFor(pos({ soldBps: 5000 }), NOW, false, opts)), ['progress-exit-curve']);
+  // Graduated positions follow the liftoff schedule, not the progress exit.
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, true, { ...opts, progressBps: 10000 })), ['sell-half-router']);
+});
+
+test('config validation rejects out-of-range holder-share and progress-exit values', () => {
+  const base = {
+    enabled: true, buyEth: '0.05', maxBuysPerDayUtc: 3, maxProgressBps: 3000,
+    maxAgeMin: 10, minDistinctBuyers: 2, sniperWallet: 1, slippageBps: 100, gasReserveEth: '0.002',
+    maxHolderShareBps: 3000, progressExitBps: 7500,
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  for (const field of ['maxHolderShareBps', 'progressExitBps']) {
+    assert.ok(validateSniperConfig({ ...base, [field]: 0 }).length > 0, `${field}=0 rejected`);
+    assert.ok(validateSniperConfig({ ...base, [field]: 10001 }).length > 0, `${field}=10001 rejected`);
+    assert.ok(validateSniperConfig({ ...base, [field]: '3000' }).length > 0, `${field} as string rejected`);
+  }
+});
+
+test('no-trade exit fires at 30 min with no trades after our buy (user 2026-11-12)', () => {
+  const p = pos(); // bought exactly 30 min ago
+  const actions = exitActionsFor(p, NOW, false, { lastTradeMs: p.boughtAtMs });
+  assert.deepEqual(types(actions), ['no-trade-curve']);
+  assert.equal(actions[0].fractionBps, 10000);
+});
+
+test('no-trade exit fires when there are no other trades at all (lastTradeMs 0)', () => {
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, false, { lastTradeMs: 0 })), ['no-trade-curve']);
+});
+
+test('no-trade exit does NOT fire when someone traded after our buy', () => {
+  const p = pos();
+  assert.deepEqual(exitActionsFor(p, NOW, false, { lastTradeMs: p.boughtAtMs + 10 * 60000 }), []);
+});
+
+test('no-trade exit does NOT fire before 30 min', () => {
+  const young = pos({ boughtAtMs: NOW - 29 * 60000 });
+  assert.deepEqual(exitActionsFor(young, NOW, false, { lastTradeMs: young.boughtAtMs }), []);
+});
+
+test('no-trade exit does NOT fire when the trade lookup failed (lastTradeMs undefined)', () => {
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, {}), []);
+});
+
+test('lastTradeMsExcludingBuy ignores our buy tx, converts seconds to ms', () => {
+  const buyTx = '0xAAA';
+  const trades = [
+    { txHash: '0xAAA', timestamp: 1794416000 }, // our buy — ignored
+    { txHash: '0xBBB', timestamp: 1794416100 },
+    { txHash: '0xCCC', timestamp: 1794415900 },
+  ];
+  assert.equal(lastTradeMsExcludingBuy({ trades, buyTx }), 1794416100000);
+  assert.equal(lastTradeMsExcludingBuy({ trades: [{ txHash: '0xAAA', timestamp: 1794416000 }], buyTx }), 0);
+  assert.equal(lastTradeMsExcludingBuy({ trades: null, buyTx }), null);
+  assert.equal(lastTradeMsExcludingBuy({ trades: [], buyTx }), 0);
+});
+
+test('config validation accepts noTradeExitMin 30, rejects 0', () => {
+  const base = {
+    enabled: true, buyEth: '0.05', maxBuysPerDayUtc: null, maxProgressBps: 3000,
+    maxAgeMin: 10, minDistinctBuyers: 2, sniperWallet: 1, slippageBps: 100, gasReserveEth: '0.002',
+    maxHolderShareBps: 3000, progressExitBps: 7500, noTradeExitMin: 30,
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  assert.ok(validateSniperConfig({ ...base, noTradeExitMin: 0 }).length > 0);
+});
+
+test('maxSellFracBps: significant holder dumping is caught, dust flippers ignored', () => {
+  const trades = [
+    { trader: '0xWHALE', side: 'buy', tokenAmount: '500000000', nativeAmount: '0.03' },
+    { trader: '0xWHALE', side: 'sell', tokenAmount: '500000000', nativeAmount: '0.02' },
+    { trader: '0xSMALL', side: 'buy', tokenAmount: '1000000', nativeAmount: '0.0001' },
+    { trader: '0xSMALL', side: 'sell', tokenAmount: '1000000', nativeAmount: '0.0001' },
+    { trader: '0xHOLD', side: 'buy', tokenAmount: '400000000', nativeAmount: '0.02' },
+  ];
+  const r = maxSellFracBps({ trades });
+  assert.equal(r.worstBps, 10000);
+  assert.equal(r.trader, '0xwhale');
+  // A holder who sold 20% of their buys.
+  const partial = [
+    { trader: '0xA', side: 'buy', tokenAmount: '100', nativeAmount: '0.03' },
+    { trader: '0xA', side: 'sell', tokenAmount: '20', nativeAmount: '0.006' },
+    { trader: '0xB', side: 'buy', tokenAmount: '100', nativeAmount: '0.03' },
+  ];
+  assert.equal(maxSellFracBps({ trades: partial }).worstBps, 2000);
+  assert.equal(maxSellFracBps({ trades: [] }), null);
+  // Small holder (<10% share) dumping 100% is ignored — only the
+  // significant holder counts, and they sold nothing.
+  const dustDumper = [
+    { trader: '0xBIG', side: 'buy', tokenAmount: '950', nativeAmount: '0.03' },
+    { trader: '0xSMALL', side: 'buy', tokenAmount: '50', nativeAmount: '0.001' },
+    { trader: '0xSMALL', side: 'sell', tokenAmount: '50', nativeAmount: '0.001' },
+  ];
+  assert.deepEqual(maxSellFracBps({ trades: dustDumper }), { worstBps: 0, trader: '0xbig' });
+});
+
+test('gbPatternBuy: single GB-sized buyer matches, two buyers or wrong size do not', () => {
+  const one = [{ trader: '0xSLOT0', side: 'buy', tokenAmount: '100', nativeAmount: '0.03' }];
+  const r = gbPatternBuy({ trades: one, minEthWei: eth('0.01'), maxEthWei: eth('0.05') });
+  assert.equal(r.buyer, '0xslot0');
+  assert.equal(r.boughtNativeWei, eth('0.03'));
+  const two = [...one, { trader: '0xOTHER', side: 'buy', tokenAmount: '50', nativeAmount: '0.02' }];
+  assert.equal(gbPatternBuy({ trades: two, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }), null);
+  const tiny = [{ trader: '0xSLOT0', side: 'buy', tokenAmount: '100', nativeAmount: '0.001' }];
+  assert.equal(gbPatternBuy({ trades: tiny, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }), null);
+  const big = [{ trader: '0xSLOT0', side: 'buy', tokenAmount: '100', nativeAmount: '0.1' }];
+  assert.equal(gbPatternBuy({ trades: big, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }), null);
+  const soldSome = [
+    { trader: '0xSLOT0', side: 'buy', tokenAmount: '100', nativeAmount: '0.03' },
+    { trader: '0xSLOT0', side: 'sell', tokenAmount: '10', nativeAmount: '0.003' },
+  ];
+  assert.equal(gbPatternBuy({ trades: soldSome, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }).buyer, '0xslot0');
+});
+
+test('anomaly exit fires when a significant holder dumped >20% (user 2026-11-12)', () => {
+  const actions = exitActionsFor(pos(), NOW, false, { worstSellFracBps: 2500 });
+  assert.deepEqual(types(actions), ['anomaly-sell-curve']);
+  assert.equal(actions[0].fractionBps, 10000);
+  // Exactly at the threshold does not fire (strictly greater).
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, { worstSellFracBps: 2000 }), []);
+  // Not checked this scan -> no fire.
+  assert.deepEqual(exitActionsFor(pos(), NOW, false, {}), []);
+  // Custom threshold respected.
+  assert.deepEqual(types(exitActionsFor(pos(), NOW, false, { worstSellFracBps: 1600, maxSellFracBps: 1500 })), ['anomaly-sell-curve']);
+});
+
+test('config validation accepts holder-sell and GB-pattern fields, rejects bad values', () => {
+  const base = {
+    enabled: true, buyEth: '0.05', maxBuysPerDayUtc: null, maxProgressBps: 3000,
+    maxAgeMin: 10, minDistinctBuyers: 2, sniperWallet: 1, slippageBps: 100, gasReserveEth: '0.002',
+    maxHolderShareBps: 3000, progressExitBps: 7500, noTradeExitMin: 30,
+    maxSellFracBps: 2000, gbPatternSingleBuyer: true, gbPatternBuyEthMin: '0.01', gbPatternBuyEthMax: '0.05',
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  assert.ok(validateSniperConfig({ ...base, maxSellFracBps: 0 }).length > 0);
+  assert.ok(validateSniperConfig({ ...base, maxSellFracBps: 10001 }).length > 0);
+  assert.ok(validateSniperConfig({ ...base, gbPatternSingleBuyer: 'yes' }).length > 0);
+  assert.ok(validateSniperConfig({ ...base, gbPatternBuyEthMin: 'abc' }).length > 0);
+});

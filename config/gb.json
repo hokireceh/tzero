@@ -1,0 +1,26 @@
+{
+ "autoNote": "Maximize run approved by user 2026-11-11 13:20 WIB ('atur aja full otomatis maximalkan, saldo boleh habis, 2x24 jam, lebih cepat tidak masalah'): auto-start next queued mission when the loop allows it, until autoUntilMs. One mission backing at a time; new mission starts when the previous one leaves backing (or is stuck >60 min past a due slot). Queue = state/gb-queue.json (token drafts prepared in advance). If the queue empties or funded wallets drop below 6, the loop waits \u2014 the window is a deadline, not a spend target. backerEth raised 0.01 -> 0.03 on 2026-11-11 ~14:43 WIB (user: 'lanjut maximalkan' = max of the recommended range; crew +150 is flat at >=0.01, only fuel scales, and 5x0.03=0.15 ETH stays safely below the ~0.28 ETH graduation threshold so all 5 backers can buy before liftoff; 0.05 was NOT recommended). WAIT TIMEOUT (2026-11-11, user delegated): a fully-backed mission whose fill keeps getting skipped by the fill gate waits for natural graduation \u2014 after backingWaitTimeoutMin (240 min) past its earliest fill time (last backer slot + 60-min hold) without graduating, it stops blocking auto-start; the next queued mission may start while it keeps waiting in state (its tick still runs and its sells execute whenever it graduates).",
+ "autoUntilMs": 1794554460000,
+ "backerCount": 5,
+ "backerEth": "0.03",
+ "backerSpacingMin": 30,
+ "creatorRotation": "round-robin",
+ "enabled": true,
+ "gasReserveEth": "0.002",
+ "holdMin": 60,
+ "maxCrewPerDay": 5,
+ "maxFillEth": "0.2",
+ "maxFillEthPerTick": "0.1",
+ "maxFuelEthPerDay": "1",
+ "minFillProgressPercent": 90,
+ "fill": {
+  "requireOutsideMomentum": true,
+  "minOutsideBuyEth": "0.02",
+  "minOutsideRiseBps": 500,
+  "momentumRecencyMin": 30
+ },
+ "note": "GB runner config. enabled:true + --live = LIVE (user approved 2026-11-11, ChiCat mission). Creator rotates round-robin over funded wallets; the creator never backs its own mission (0 points). Fill only after the last backer's 60-min hold AND on-chain progress >= minFillProgressPercent; sells start fill + sellDelayMin via the TzeroSwap router. FILL GATE (MoonPanda lesson 2026-11-11, user approved 2026-11-11 21:28 WIB): a fill also needs strong OUTSIDE buying since the last backer buy \u2014 outside buy volume >= fill.minOutsideBuyEth AND outside buys moved progress >= fill.minOutsideRiseBps AND the most recent outside buy within fill.momentumRecencyMin; otherwise the fill is skipped and the mission waits for natural graduation (ChiCat/ChiDog graduated with no fill). Set fill.requireOutsideMomentum:false to disable the gate.",
+ "sellDelayMin": 70,
+ "slippageBps": 100,
+ "backingWaitTimeoutMin": 240
+}

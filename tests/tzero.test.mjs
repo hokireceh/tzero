@@ -1,0 +1,1069 @@
+// Offline unit tests (no network). Run: npm test  (node --test tests/)
+// Live checks live in scripts/smoke.mjs — never in unit tests.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ethers } from 'ethers';
+import {
+  BRIDGE_DEPOSIT_MIN_GAS_LIMIT,
+  L1_STANDARD_BRIDGE_SEPOLIA,
+  SEPOLIA_CHAIN_ID,
+} from '../src/tzero/config.mjs';
+import { buildDepositRequest, parseAmount } from '../scripts/bridge-to-base.mjs';
+import {
+  addressOf,
+  allAddressesUnique,
+  listWalletSlots,
+  slotKeys,
+} from '../src/tzero/wallets.mjs';
+import { buildSweepRequest, sweepReserveWei } from '../src/tzero/sweep.mjs';
+import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/funding.mjs';
+import {
+  backingStuck,
+  backingWaitTimedOut,
+  canBack,
+  computeSchedule,
+  dailyUsageFor,
+  dueActions,
+  estimatePoints,
+  nextCreatorIndex,
+  outsideMomentum,
+  selectBacker,
+  selectFillWallet,
+  shouldAutoStart,
+} from '../src/tzero/gb.mjs';
+import { buildRouterSellRequest } from '../src/tzero/writes.mjs';
+import {
+  computeMinOut,
+  dailyStateFor,
+  remainingWeiToday,
+  selectCandidates,
+  validateConfig,
+} from '../src/tzero/autofuel.mjs';
+import { diffEvents, loadState } from '../scripts/monitor.mjs';
+import {
+  CHAIN_ID,
+  CONTRACTS,
+  assertChainId,
+} from '../src/tzero/config.mjs';
+import { backoffMs } from '../src/tzero/http.mjs';
+import { CANDLE_INTERVALS, apiUrl } from '../src/tzero/api.mjs';
+import { buildSignalMessage, parseTweetUrl } from '../src/tzero/signal.mjs';
+import {
+  buildBuyRequest,
+  buildCreateRequest,
+  buildSellRequest,
+  buildStakeRequest,
+  broadcast,
+} from '../src/tzero/writes.mjs';
+import { missionsNearLiftoff, kingChanged } from '../src/tzero/liftoff.mjs';
+import { amountOutForReserves } from '../src/tzero/chain.mjs';
+import { listFaucets } from '../src/tzero/faucet.mjs';
+import {
+  T0_TOKEN,
+  distinctBuyers,
+  distinctTraders,
+  estimateSniperPoints,
+  exitActionsFor,
+  firstSeenFromFeed,
+  isCandidate,
+  ownTokenExclusions,
+  positionPnl,
+  pruneSeen,
+  selectCandidates as selectSniperCandidates,
+  sniperStateFor,
+  summarizePnl,
+  validateSniperConfig,
+} from '../src/tzero/sniper.mjs';
+import { MM_DEFAULTS, candleRange, signalFor, tradesLastHour, watchlistFromGb } from '../src/tzero/mm.mjs';
+
+const ZERO = '0x0000000000000000000000000000000000000000';
+const TOKEN = '0x15522727F10Ea666Ebb4fD4c23B394580F10FED4';
+
+test('config: Base Sepolia, never the Zero chain', () => {
+  assert.equal(CHAIN_ID, 84532);
+  assert.equal(assertChainId(84532), true);
+  assert.equal(assertChainId('0x14a34'), true);
+  assert.equal(assertChainId(84532n), true); // ethers returns BigInt — must not fail
+  assert.throws(() => assertChainId(1), /Wrong chain/);
+  assert.throws(() => assertChainId(543210), /Wrong chain/); // Zerion ZERO, not this chain
+  for (const address of Object.values(CONTRACTS)) {
+    assert.match(address, /^0x[0-9a-fA-F]{40}$/, address);
+  }
+});
+
+test('apiUrl rejects paths without a leading slash', () => {
+  assert.equal(apiUrl('/api/home'), 'https://testnet.tzer0.fun/api/home');
+  assert.throws(() => apiUrl('api/home'), /must start with/);
+});
+
+test('candle intervals are exactly the ones seen in the bundle', () => {
+  assert.deepEqual([...CANDLE_INTERVALS], ['1m', '5m', '15m', '1h', '4h']);
+});
+
+test('backoff stays within [0, cap] and grows with attempts', () => {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    for (let i = 0; i < 20; i += 1) {
+      const ms = backoffMs(attempt, 500, 8000);
+      assert.ok(ms >= 0 && ms <= 8000, `backoff ${ms} out of range`);
+    }
+  }
+});
+
+test('signal: tweet URL validation', () => {
+  assert.equal(parseTweetUrl('https://x.com/T0dotfun/status/2117655546564337701'), '2117655546564337701');
+  assert.equal(parseTweetUrl('https://mobile.twitter.com/a/status/000123'), '123');
+  assert.equal(parseTweetUrl('https://x.com/i/web/status/456'), '456');
+  assert.throws(() => parseTweetUrl('http://x.com/a/status/1'), /https/);
+  assert.throws(() => parseTweetUrl('https://example.com/a/status/1'), /x\.com/);
+  assert.throws(() => parseTweetUrl('https://x.com/a/1'), /tweet id/);
+});
+
+test('signal: message template matches the frontend byte-for-byte', () => {
+  const message = buildSignalMessage({
+    address: TOKEN,
+    tweetId: '2117655546564337701',
+    follow: true,
+    issuedAt: '2026-11-11T00:00:00.000Z',
+    nonce: '0123456789abcdef01234567',
+  });
+  assert.equal(
+    message,
+    [
+      'Tzero Pre-flight Points: link my X post',
+      `Wallet: ${TOKEN}`,
+      'Post: 2117655546564337701',
+      'Follow @T0dotfun: yes',
+      'Issued at: 2026-11-11T00:00:00.000Z',
+      'Nonce: 0123456789abcdef01234567',
+    ].join('\n'),
+  );
+});
+
+test('writes: builders are pure and validate inputs', () => {
+  const create = buildCreateRequest({
+    name: 'Test',
+    symbol: 'TST',
+    uri: 'https://example.com/meta.json',
+    creationFeeWei: 100000000000000n, // 0.0001 ETH
+    initialBuyWei: 0n,
+  });
+  assert.equal(create.to, CONTRACTS.launchpad);
+  assert.equal(create.value, 100000000000000n);
+  assert.match(create.data, /^0x[0-9a-f]+$/);
+
+  assert.throws(
+    () => buildCreateRequest({ name: '', symbol: 'TST', uri: 'https://example.com/m.json', creationFeeWei: 1n }),
+    /name/,
+  );
+  assert.throws(
+    () => buildCreateRequest({ name: 'Test', symbol: 'TOOLONGSYMBOL', uri: 'https://example.com/m.json', creationFeeWei: 1n }),
+    /symbol/,
+  );
+  assert.throws(
+    () => buildCreateRequest({ name: 'Test', symbol: 'TST', uri: 'ipfs://x', creationFeeWei: 1n }),
+    /https/,
+  );
+
+  const buy = buildBuyRequest({ token: TOKEN, minTokensOut: 1n, valueWei: 1000000000000000n });
+  assert.equal(buy.to, CONTRACTS.launchpad);
+  const sell = buildSellRequest({ token: TOKEN, tokensIn: 10n, minNativeOut: 1n });
+  assert.equal(sell.value, 0n);
+  const stake = buildStakeRequest({ amountWei: 100n, action: 'stake' });
+  assert.equal(stake.to, CONTRACTS.t0Staking);
+  assert.throws(() => buildStakeRequest({ amountWei: 1n, action: 'bogus' }), /Unknown staking action/);
+});
+
+test('writes: broadcast refuses without confirm + signer', async () => {
+  const request = buildBuyRequest({ token: TOKEN, minTokensOut: 1n, valueWei: 1n });
+  await assert.rejects(() => broadcast(request, {}), /confirm: true/);
+  await assert.rejects(
+    () => broadcast(request, { confirm: true, signer: {} }),
+    /no signer/,
+  );
+  // With confirm + a signer the gate passes: the fake signer records the call.
+  let sent = null;
+  const fakeSigner = { sendTransaction: async (tx) => { sent = tx; return { hash: '0x0' }; } };
+  await broadcast(request, { confirm: true, signer: fakeSigner });
+  assert.equal(sent.to, CONTRACTS.launchpad);
+});
+
+test('liftoff: pure threshold + king-change checks', () => {
+  const home = {
+    king: { token: '0xaaaa', symbol: 'AAA' },
+    closest: [
+      { token: '0xaaaa', symbol: 'AAA', progressPercent: 97.8 },
+      { token: '0xbbbb', symbol: 'BBB', progressPercent: 50 },
+    ],
+  };
+  assert.equal(missionsNearLiftoff(home, 95).length, 1);
+  assert.equal(missionsNearLiftoff(home, 95)[0].symbol, 'AAA');
+  assert.equal(missionsNearLiftoff(home, 99).length, 0);
+  assert.equal(missionsNearLiftoff(null, 95).length, 0);
+  assert.equal(kingChanged(null, home).current.symbol, 'AAA');
+  assert.equal(kingChanged({ token: '0xaaaa' }, home), null);
+  assert.equal(kingChanged({ token: '0xcccc' }, home).current.symbol, 'AAA');
+});
+
+test('faucet: links only, never an endpoint', () => {
+  const faucets = listFaucets();
+  assert.ok(faucets.length >= 3);
+  for (const faucet of faucets) {
+    assert.match(faucet.url, /^https:\/\//);
+  }
+  assert.equal(ZERO, '0x0000000000000000000000000000000000000000');
+});
+// Offline unit tests for automation (no network). Run: npm test
+const EMPTY_CONFIG = {
+  enabled: false,
+  minProgressPercent: null,
+  buyEthPerMission: null,
+  maxSpendEthPerDayUtc: null,
+  maxBuysPerDay: null,
+  slippageBps: 100,
+  gasReserveEth: 0.002,
+  excludeSymbols: [],
+};
+
+const GOOD_CONFIG = {
+  enabled: true,
+  minProgressPercent: 95,
+  buyEthPerMission: 0.01,
+  maxSpendEthPerDayUtc: 0.05,
+  maxBuysPerDay: 3,
+  slippageBps: 100,
+  gasReserveEth: 0.002,
+  excludeSymbols: ['SCAM'],
+};
+
+test('autofuel: config validation refuses incomplete or unsafe config', () => {
+  const emptyErrors = validateConfig(EMPTY_CONFIG);
+  assert.ok(emptyErrors.length >= 4, `expected several errors, got ${emptyErrors}`);
+  assert.ok(emptyErrors.some((e) => e.includes('enabled must be true')));
+  assert.ok(emptyErrors.some((e) => e.includes('minProgressPercent')));
+  assert.ok(emptyErrors.some((e) => e.includes('buyEthPerMission')));
+  assert.equal(validateConfig(GOOD_CONFIG).length, 0);
+  assert.ok(validateConfig({ ...GOOD_CONFIG, slippageBps: 1 }).length > 0);
+  assert.ok(validateConfig({ ...GOOD_CONFIG, buyEthPerMission: 0.1 }).some((e) => e.includes('must not exceed')));
+  assert.ok(validateConfig(null).length > 0);
+});
+
+test('autofuel: candidate selection filters and sorts', () => {
+  const home = {
+    closest: [
+      { token: '0xaaaa', symbol: 'AAA', progressPercent: 99.5, graduated: false },
+      { token: '0xbbbb', symbol: 'SCAM', progressPercent: 99.9, graduated: false },
+      { token: '0xcccc', symbol: 'CCC', progressPercent: 50, graduated: false },
+      { token: '0xdddd', symbol: 'DDD', progressPercent: 98, graduated: true },
+      { token: '0xeeee', symbol: 'EEE', progressPercent: 97, graduated: false },
+    ],
+  };
+  const picked = selectCandidates(home, GOOD_CONFIG, ['0xeeee']);
+  assert.deepEqual(picked.map((p) => p.symbol), ['AAA']);
+});
+
+test('autofuel: min-out math and daily cap', () => {
+  assert.equal(computeMinOut(1000000n, 100), 990000n);
+  assert.equal(computeMinOut(100n, 100), 99n);
+  const state = dailyStateFor(null, new Date('2026-11-11T00:00:00Z'));
+  assert.equal(state.dateUtc, '2026-11-11');
+  assert.equal(state.spentWei, '0');
+  const rolled = dailyStateFor(state, new Date('2026-11-12T00:00:00Z'));
+  assert.equal(rolled.dateUtc, '2026-11-12');
+  assert.equal(remainingWeiToday({ spentWei: '10000000000000000' }, 0.05), 40000000000000000n);
+  assert.equal(remainingWeiToday({ spentWei: '50000000000000000' }, 0.05), 0n);
+});
+
+test('monitor: diffEvents is idempotent — no events on unchanged state', () => {
+  const prev = loadState('/nonexistent/path/state.json');
+  const round = {
+    near: [{ token: '0xaaaa', symbol: 'AAA', name: 'A', progressPercent: 99 }],
+    kingChange: null,
+    stats: { liftoffs: 100 },
+  };
+  const points = { totalPoints: 1000, wallets: 10, eligibleWallets: 5 };
+  const first = diffEvents(prev, round, points);
+  assert.equal(first.length, 1); // only new-near-liftoff (points baseline not yet set)
+  assert.equal(first[0].type, 'new-near-liftoff');
+  const prev2 = { seenNear: { '0xaaaa': {} }, kingToken: null, liftoffs: 100, totalPoints: 1000 };
+  assert.equal(diffEvents(prev2, round, points).length, 0);
+  const round2 = { ...round, kingChange: { previous: null, current: { token: '0xbbbb', symbol: 'BBB' } } };
+  const changed = diffEvents(prev2, round2, points);
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].type, 'king-changed');
+});
+// Offline unit tests for the Sepolia -> Base Sepolia bridge builder.
+const WALLET = '0xbF359a64dF4E37f0D5817a2C700e592016425501';
+
+test('bridge: config values are the canonical Base docs values', () => {
+  assert.equal(SEPOLIA_CHAIN_ID, 11155111);
+  assert.equal(L1_STANDARD_BRIDGE_SEPOLIA, '0xfd0Bf71F60660E2f608ed56e1659C450eB113120');
+  assert.equal(BRIDGE_DEPOSIT_MIN_GAS_LIMIT, 200_000);
+});
+
+test('bridge: deposit request encodes depositETHTo with the wallet as recipient', () => {
+  const request = buildDepositRequest({ to: WALLET, amountWei: ethers.parseEther('0.05') });
+  assert.equal(request.to, L1_STANDARD_BRIDGE_SEPOLIA);
+  assert.equal(request.value, ethers.parseEther('0.05'));
+  // Selector of depositETHTo(address,uint32,bytes) — computed, not hardcoded.
+  const iface = new ethers.Interface(['function depositETHTo(address _to, uint32 _minGasLimit, bytes _extraData) payable']);
+  const expected = iface.encodeFunctionData('depositETHTo', [WALLET, 200_000, '0x']);
+  assert.equal(request.data, expected);
+  assert.throws(() => buildDepositRequest({ to: 'not-an-address', amountWei: 1n }), /Invalid recipient/);
+});
+
+test('bridge: --amount is required and must be positive', () => {
+  assert.equal(parseAmount(['--amount', '0.05']), ethers.parseEther('0.05'));
+  assert.throws(() => parseAmount([]), /Missing --amount/);
+  assert.throws(() => parseAmount(['--amount', '0']), /must be > 0/);
+  assert.throws(() => parseAmount(['--amount', 'abc']), /invalid FixedNumber string value/);
+});
+
+// Offline unit tests for the multi-wallet helpers.
+const WALLET_1_KEY = '0x' + '11'.repeat(32);
+const WALLET_2_KEY = '0x' + '22'.repeat(32);
+
+test('wallets: slot keys are unnumbered for #1 and zero-padded after', () => {
+  assert.deepEqual(slotKeys(1), { addressKey: 'TZERO_WALLET_ADDRESS', privateKeyKey: 'TZERO_WALLET_PRIVATE_KEY' });
+  assert.deepEqual(slotKeys(2), { addressKey: 'TZERO_WALLET_02_ADDRESS', privateKeyKey: 'TZERO_WALLET_02_PRIVATE_KEY' });
+  assert.deepEqual(slotKeys(20), { addressKey: 'TZERO_WALLET_20_ADDRESS', privateKeyKey: 'TZERO_WALLET_20_PRIVATE_KEY' });
+  assert.throws(() => slotKeys(0), /1\.\.20/);
+  assert.throws(() => slotKeys(21), /1\.\.20/);
+});
+
+test('wallets: listWalletSlots derives the address from the key when the address line is missing', () => {
+  const slots = listWalletSlots({ TZERO_WALLET_PRIVATE_KEY: WALLET_1_KEY, TZERO_WALLET_02_PRIVATE_KEY: WALLET_2_KEY });
+  assert.equal(slots.length, 2);
+  assert.equal(slots[0].index, 1);
+  assert.equal(slots[0].address, addressOf(WALLET_1_KEY));
+  assert.equal(slots[1].index, 2);
+  assert.equal(slots[1].address, addressOf(WALLET_2_KEY));
+  assert.ok(allAddressesUnique(slots));
+});
+
+test('wallets: listWalletSlots rejects an address that does not match its key', () => {
+  assert.throws(
+    () => listWalletSlots({ TZERO_WALLET_PRIVATE_KEY: WALLET_1_KEY, TZERO_WALLET_ADDRESS: addressOf(WALLET_2_KEY) }),
+    /does not match its private key/,
+  );
+});
+
+test('wallets: allAddressesUnique catches duplicates', () => {
+  const a = addressOf(WALLET_1_KEY);
+  assert.equal(allAddressesUnique([{ address: a }, { address: a }]), false);
+  assert.equal(allAddressesUnique([{ address: a }, { address: addressOf(WALLET_2_KEY) }]), true);
+});
+
+// Offline unit tests for the sweep (collect-back) builder.
+const SWEEP_FROM = '0xbF359a64dF4E37f0D5817a2C700e592016425501';
+const SWEEP_TO = '0x000000000000000000000000000000000000dEaD';
+
+test('sweep: reserve is 2x the 21,000-gas cost at the given gas price', () => {
+  assert.equal(sweepReserveWei(1_000_000_000n), 21_000n * 1_000_000_000n * 2n);
+});
+
+test('sweep: request sends balance minus reserve', () => {
+  const request = buildSweepRequest({
+    from: SWEEP_FROM,
+    to: SWEEP_TO,
+    balanceWei: ethers.parseEther('0.09'),
+    gasPriceWei: 1_000_000_000n,
+  });
+  assert.equal(request.value, ethers.parseEther('0.09') - 21_000n * 1_000_000_000n * 2n);
+  assert.equal(request.to, ethers.getAddress(SWEEP_TO));
+  assert.equal(request.gasLimit, 21_000n);
+});
+
+test('sweep: returns null when the balance does not cover the reserve', () => {
+  assert.equal(
+    buildSweepRequest({ from: SWEEP_FROM, to: SWEEP_TO, balanceWei: 1000n, gasPriceWei: 1_000_000_000n }),
+    null,
+  );
+});
+
+test('sweep: rejects a bad destination and a self-transfer', () => {
+  assert.throws(
+    () => buildSweepRequest({ from: SWEEP_FROM, to: 'not-an-address', balanceWei: 1n, gasPriceWei: 1n }),
+    /Invalid destination/,
+  );
+  assert.throws(
+    () => buildSweepRequest({ from: SWEEP_FROM, to: SWEEP_FROM, balanceWei: ethers.parseEther('1'), gasPriceWei: 1n }),
+    /must differ from the source/,
+  );
+});
+
+// Offline unit tests for the funding watcher helpers.
+test('funding: first sight baselines the balance without pending', () => {
+  const out = accumulatePending({ lastSeenBalanceWei: null, pendingWei: 0n, currentBalanceWei: ethers.parseEther('0.0125') });
+  assert.equal(out.pendingWei, 0n);
+  assert.equal(out.lastSeenBalanceWei, ethers.parseEther('0.0125'));
+});
+
+test('funding: positive deltas accumulate, drops do not reduce pending', () => {
+  let out = accumulatePending({ lastSeenBalanceWei: ethers.parseEther('0.0125'), pendingWei: 0n, currentBalanceWei: ethers.parseEther('1.0125') });
+  assert.equal(out.pendingWei, ethers.parseEther('1'));
+  out = accumulatePending({ lastSeenBalanceWei: out.lastSeenBalanceWei, pendingWei: out.pendingWei, currentBalanceWei: ethers.parseEther('0.001') });
+  assert.equal(out.pendingWei, ethers.parseEther('1'));
+  assert.equal(out.lastSeenBalanceWei, ethers.parseEther('0.001'));
+});
+
+test('funding: bridge amount respects threshold, reserve and pending', () => {
+  const min = ethers.parseEther('0.05');
+  const reserve = ethers.parseEther('0.001');
+  // Below threshold -> nothing.
+  assert.equal(
+    bridgeAmountFor({ balanceWei: ethers.parseEther('0.04'), pendingWei: ethers.parseEther('0.04'), reserveWei: reserve, minNewFundsWei: min }),
+    0n,
+  );
+  // Pending above threshold -> bridge the pending amount.
+  assert.equal(
+    bridgeAmountFor({ balanceWei: ethers.parseEther('1.0125'), pendingWei: ethers.parseEther('1'), reserveWei: reserve, minNewFundsWei: min }),
+    ethers.parseEther('1'),
+  );
+  // Balance minus reserve smaller than pending -> bridge what is available.
+  assert.equal(
+    bridgeAmountFor({ balanceWei: ethers.parseEther('0.05'), pendingWei: ethers.parseEther('1'), reserveWei: reserve, minNewFundsWei: min }),
+    ethers.parseEther('0.049'),
+  );
+  // Balance does not cover the reserve -> nothing.
+  assert.equal(
+    bridgeAmountFor({ balanceWei: ethers.parseEther('0.0005'), pendingWei: ethers.parseEther('1'), reserveWei: reserve, minNewFundsWei: min }),
+    0n,
+  );
+});
+
+test('funding: parseEth rejects bad values', () => {
+  assert.equal(parseEth('0.05', 'minNewFundsEth'), ethers.parseEther('0.05'));
+  assert.throws(() => parseEth('abc', 'minNewFundsEth'), /Invalid minNewFundsEth/);
+  assert.throws(() => parseEth('-1', 'minNewFundsEth'), /Invalid minNewFundsEth/);
+});
+
+// Offline unit tests for the GB runner pure logic + router sell builder.
+const GB_NOW = Date.UTC(2026, 10, 11, 12, 0, 0);
+const GB_CONFIG = {
+  backerCount: 5,
+  backerSpacingMin: 30,
+  holdMin: 60,
+  sellDelayMin: 70,
+  maxCrewPerDay: 5,
+  maxFuelEthPerDay: '1',
+  backingWaitTimeoutMin: 240,
+  fill: { requireOutsideMomentum: true, minOutsideBuyEth: '0.02', minOutsideRiseBps: 500, momentumRecencyMin: 30 },
+};
+
+function gbMission(overrides = {}) {
+  return {
+    id: 'gb-test',
+    name: 'Test',
+    symbol: 'TST',
+    creatorIndex: 1,
+    creatorAddress: '0xbF359a64dF4E37f0D5817a2C700e592016425501',
+    token: '0x0000000000000000000000000000000000000001',
+    createdAtMs: GB_NOW,
+    status: 'backing',
+    backers: [],
+    filledAtMs: null,
+    filledEthWei: '0',
+    positionsSold: {},
+    ...overrides,
+  };
+}
+
+test('gb: schedule staggers backers 30 min and fill after the last hold', () => {
+  const s = computeSchedule({ createdAtMs: GB_NOW, backerCount: 5, backerSpacingMin: 30, holdMin: 60 });
+  assert.equal(s.backerAtMs.length, 5);
+  assert.equal(s.backerAtMs[0], GB_NOW);
+  assert.equal(s.backerAtMs[4], GB_NOW + 4 * 30 * 60000);
+  assert.equal(s.earliestFillMs, GB_NOW + 4 * 30 * 60000 + 60 * 60000);
+});
+
+test('gb: dueActions returns one backer slot at a time, then fill, then sells', () => {
+  const m = gbMission();
+  assert.deepEqual(dueActions(m, GB_NOW, GB_CONFIG).map((a) => a.type), ['backer']);
+  // Slot 0 stays due until it is executed; slot 1 is not due before +30 min.
+  const m1 = gbMission({ backers: [{ walletIndex: 2, atMs: GB_NOW }] });
+  assert.deepEqual(dueActions(m1, GB_NOW + 10 * 60000, GB_CONFIG), []);
+  assert.deepEqual(dueActions(m1, GB_NOW + 30 * 60000, GB_CONFIG).map((a) => a.type), ['backer']);
+  const backers = [2, 3, 4, 5, 6].map((w) => ({ walletIndex: w, atMs: GB_NOW }));
+  const m5 = gbMission({ backers });
+  // Hold ends at last backer + 60 min; fill is due only after that.
+  assert.deepEqual(dueActions(m5, GB_NOW + 4 * 30 * 60000 + 59 * 60000, GB_CONFIG), []);
+  assert.deepEqual(dueActions(m5, GB_NOW + 4 * 30 * 60000 + 60 * 60000, GB_CONFIG).map((a) => a.type), ['fill']);
+  const mf = gbMission({ backers, filledAtMs: GB_NOW + 200 * 60000, status: 'filled' });
+  assert.deepEqual(dueActions(mf, GB_NOW + 200 * 60000 + 69 * 60000, GB_CONFIG), []);
+  const sells = dueActions(mf, GB_NOW + 200 * 60000 + 70 * 60000, GB_CONFIG);
+  assert.equal(sells.filter((a) => a.type === 'sell').length, 5);
+  const sold = gbMission({ backers, filledAtMs: GB_NOW + 200 * 60000, status: 'filled', positionsSold: { 2: { tx: '0x1', atMs: 1 } } });
+  assert.equal(dueActions(sold, GB_NOW + 200 * 60000 + 70 * 60000, GB_CONFIG).filter((a) => a.type === 'sell').length, 4);
+});
+
+test('gb: creator cannot back its own mission; caps are enforced', () => {
+  const m = gbMission();
+  const usage = { dateUtc: '2026-11-11', crew: { 3: 5 }, fuelWei: { 4: ethers.parseEther('0.995').toString() } };
+  assert.equal(canBack({ walletIndex: 1, mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG }).ok, false);
+  assert.equal(canBack({ walletIndex: 2, mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG }).ok, true);
+  assert.equal(canBack({ walletIndex: 3, mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG }).ok, false);
+  assert.equal(canBack({ walletIndex: 4, mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG }).ok, false);
+  assert.equal(canBack({ walletIndex: 4, mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.001'), config: GB_CONFIG }).ok, true);
+  const mBacked = gbMission({ backers: [{ walletIndex: 2, atMs: GB_NOW }] });
+  assert.equal(canBack({ walletIndex: 2, mission: mBacked, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG }).ok, false);
+});
+
+test('gb: backer selection skips the creator and capped wallets; fill picks most remaining fuel', () => {
+  const m = gbMission();
+  const usage = { dateUtc: '2026-11-11', crew: {}, fuelWei: { 2: ethers.parseEther('0.9').toString() } };
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG, fundedIndices: [1, 2, 3] }), 2);
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: ethers.parseEther('0.01'), config: GB_CONFIG, fundedIndices: [1] }), null);
+  const m5 = gbMission({ backers: [2, 3, 4, 5, 6].map((w) => ({ walletIndex: w, atMs: GB_NOW })) });
+  assert.equal(selectFillWallet({ mission: m5, dailyUsage: usage, config: GB_CONFIG, fundedIndices: [1, 2, 3, 4] }), 3);
+  assert.equal(selectFillWallet({ mission: m5, dailyUsage: usage, config: GB_CONFIG, fundedIndices: [1] }), null);
+});
+
+test('gb: backer selection rotates round-robin across all funded wallets', () => {
+  const m = gbMission();
+  const usage = { dateUtc: '2026-11-11', crew: {}, fuelWei: {} };
+  const buy = ethers.parseEther('0.01');
+  const funded = [1, 2, 3, 4, 5, 6];
+  // No anchor: lowest eligible (creator 1 skipped) — old behavior preserved.
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded }), 2);
+  // After #2: next eligible is #3; after #6: wraps around to #2 (1 is creator).
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, afterIndex: 2 }), 3);
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, afterIndex: 6 }), 2);
+  // Skips capped wallets in rotation order: #3 at crew cap -> #4.
+  const capped = { dateUtc: '2026-11-11', crew: { 3: 5 }, fuelWei: {} };
+  assert.equal(selectBacker({ mission: m, dailyUsage: capped, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, afterIndex: 2 }), 4);
+  // Full cycle over 20 wallets: successive picks cover every wallet once.
+  const mFree = gbMission({ creatorIndex: 99 });
+  const all20 = Array.from({ length: 20 }, (_, i) => i + 1);
+  let last = null;
+  const seen = [];
+  for (let k = 0; k < 20; k++) {
+    const pick = selectBacker({ mission: mFree, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: all20, afterIndex: last });
+    seen.push(pick);
+    last = pick;
+  }
+  assert.deepEqual(seen, all20);
+});
+
+test('gb: creator rotates round-robin over funded wallets', () => {
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [1, 2, 3] }), 1);
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: 1, fundedIndices: [1, 2, 3] }), 2);
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: 3, fundedIndices: [1, 2, 3] }), 1);
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: 2, fundedIndices: [1, 2, 3] }), 3);
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [] }), null);
+});
+
+test('gb: points estimate follows the docs (500 creator + 150/backer + 1000/ETH fuel)', () => {
+  const m = gbMission({ backers: [2, 3, 4, 5, 6].map((w) => ({ walletIndex: w, atMs: GB_NOW })), status: 'filled', filledAtMs: GB_NOW });
+  assert.deepEqual(estimatePoints(m, '0.01'), { creator: 500, crew: 750, fuel: 50, total: 1300 });
+  const mOpen = gbMission({ backers: [{ walletIndex: 2, atMs: GB_NOW }] });
+  assert.deepEqual(estimatePoints(mOpen, '0.01'), { creator: 0, crew: 150, fuel: 10, total: 160 });
+});
+
+// Fill gate (MoonPanda lesson 2026-11-11): a fill needs strong OUTSIDE
+// buying since the last backer buy. Trade timestamps are SECONDS.
+const GB_FLEET = [
+  '0xbF359a64dF4E37f0D5817a2C700e592016425501', // wallet #1
+  '0xe5aB96BF3fe72976edd3B34137F19Fc46B97cC44', // wallet #2
+];
+const GB_OUTSIDER = '0x1111111111111111111111111111111111111111';
+
+function gbTrade({ trader, side = 'buy', nativeAmount = '0.01', tokenAmount = '10000000', atMs }) {
+  return { trader, side, nativeAmount, tokenAmount, timestamp: Math.floor(atMs / 1000) };
+}
+
+test('gb: fill gate allows the fill when outside momentum is strong', () => {
+  const lastBackerAtMs = GB_NOW + 120 * 60000;
+  const nowMs = lastBackerAtMs + 60 * 60000; // earliest fill
+  const trades = [
+    gbTrade({ trader: GB_FLEET[0], nativeAmount: '0.03', tokenAmount: '30000000', atMs: lastBackerAtMs }), // our own buy: ignored
+    gbTrade({ trader: GB_OUTSIDER, nativeAmount: '0.02', tokenAmount: '30000000', atMs: nowMs - 20 * 60000 }),
+    gbTrade({ trader: GB_OUTSIDER, nativeAmount: '0.015', tokenAmount: '25000000', atMs: nowMs - 10 * 60000 }),
+  ];
+  const r = outsideMomentum({ trades, fleetAddresses: GB_FLEET, windowStartMs: lastBackerAtMs, nowMs, config: GB_CONFIG });
+  assert.equal(r.ok, true);
+  assert.equal(r.outsideBuyCount, 2);
+  assert.ok(Math.abs(r.outsideBuyEth - 0.035) < 1e-9);
+  // 55,000,000 / 793,100,000 * 10000 = ~693 bps.
+  assert.ok(r.outsideRiseBps >= 500 && r.outsideRiseBps < 700);
+});
+
+test('gb: fill gate skips the fill when progress rose only from our own buys', () => {
+  const lastBackerAtMs = GB_NOW + 120 * 60000;
+  const nowMs = lastBackerAtMs + 60 * 60000;
+  const trades = [
+    gbTrade({ trader: GB_FLEET[0], nativeAmount: '0.03', tokenAmount: '30000000', atMs: lastBackerAtMs }),
+    gbTrade({ trader: GB_FLEET[1], nativeAmount: '0.03', tokenAmount: '30000000', atMs: nowMs - 5 * 60000 }),
+  ];
+  const r = outsideMomentum({ trades, fleetAddresses: GB_FLEET, windowStartMs: lastBackerAtMs, nowMs, config: GB_CONFIG });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /no outside buys/);
+  assert.equal(r.outsideBuyCount, 0);
+});
+
+test('gb: fill gate skips the fill when outside volume is thin', () => {
+  const lastBackerAtMs = GB_NOW + 120 * 60000;
+  const nowMs = lastBackerAtMs + 60 * 60000;
+  const trades = [
+    gbTrade({ trader: GB_OUTSIDER, nativeAmount: '0.005', tokenAmount: '10000000', atMs: nowMs - 10 * 60000 }),
+  ];
+  const r = outsideMomentum({ trades, fleetAddresses: GB_FLEET, windowStartMs: lastBackerAtMs, nowMs, config: GB_CONFIG });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /0\.0050 ETH < 0\.02 ETH/);
+});
+
+test('gb: fill gate skips the fill when outside buys are stale', () => {
+  const lastBackerAtMs = GB_NOW + 120 * 60000;
+  const nowMs = lastBackerAtMs + 60 * 60000;
+  const trades = [
+    gbTrade({ trader: GB_OUTSIDER, nativeAmount: '0.05', tokenAmount: '60000000', atMs: nowMs - 45 * 60000 }),
+  ];
+  const r = outsideMomentum({ trades, fleetAddresses: GB_FLEET, windowStartMs: lastBackerAtMs, nowMs, config: GB_CONFIG });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /momentum stale/);
+});
+
+test('gb: fill gate would have skipped the MoonPanda fill (regression)', () => {
+  // MoonPanda 2026-11-11: outside buys after the last backer buy were
+  // ~0.03 ETH and moved progress only ~250 bps — below the 500 bps bar.
+  // The 0.1 ETH fill at ~90% lost ~0.124 ETH; the gate must say no here.
+  const lastBackerAtMs = GB_NOW + 120 * 60000;
+  const nowMs = lastBackerAtMs + 60 * 60000;
+  const trades = [
+    gbTrade({ trader: GB_OUTSIDER, nativeAmount: '0.03', tokenAmount: '20000000', atMs: nowMs - 15 * 60000 }),
+  ];
+  const r = outsideMomentum({ trades, fleetAddresses: GB_FLEET, windowStartMs: lastBackerAtMs, nowMs, config: GB_CONFIG });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /252 bps < 500 bps/);
+});
+
+test('gb: fill gate disabled in config lets the fill through', () => {
+  const cfg = { ...GB_CONFIG, fill: { requireOutsideMomentum: false } };
+  const r = outsideMomentum({ trades: [], fleetAddresses: GB_FLEET, windowStartMs: GB_NOW, nowMs: GB_NOW + 60 * 60000, config: cfg });
+  assert.equal(r.ok, true);
+  assert.match(r.reason, /disabled/);
+});
+
+test('gb: natural graduation proceeds without a fill', () => {
+  // A fully-backed mission that graduates on-chain (runner marks it
+  // filled, filledEthWei stays '0' — no fill ever bought) goes straight
+  // to sells after sellDelayMin; no fill action is ever emitted for it.
+  const backers = [2, 3, 4, 5, 6].map((w) => ({ walletIndex: w, atMs: GB_NOW }));
+  const m = gbMission({ backers, filledAtMs: GB_NOW + 200 * 60000, filledEthWei: '0', status: 'filled' });
+  const actions = dueActions(m, GB_NOW + 200 * 60000 + 70 * 60000, GB_CONFIG);
+  assert.equal(actions.filter((a) => a.type === 'fill').length, 0);
+  assert.equal(actions.filter((a) => a.type === 'sell').length, 5);
+});
+
+test('gb: shouldAutoStart gates the 48h maximize loop', () => {
+  const base = {
+    missions: [], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 7, queueLength: 3, nowMs: GB_NOW, autoUntilMs: GB_NOW + 48 * 3600000, config: GB_CONFIG,
+  };
+  assert.equal(shouldAutoStart(base).ok, true);
+  // Window ended.
+  assert.equal(shouldAutoStart({ ...base, nowMs: GB_NOW + 49 * 3600000 }).ok, false);
+  // Queue empty.
+  assert.equal(shouldAutoStart({ ...base, queueLength: 0 }).ok, false);
+  // Too few funded wallets.
+  assert.equal(shouldAutoStart({ ...base, fundedCount: 5 }).ok, false);
+  // A mission still backing blocks the next start.
+  assert.equal(shouldAutoStart({ ...base, missions: [gbMission()] }).ok, false);
+  // A filled (graduated, selling) mission does NOT block.
+  assert.equal(shouldAutoStart({ ...base, missions: [gbMission({ status: 'filled', filledAtMs: GB_NOW })] }).ok, true);
+  // A stuck backing mission (next slot overdue >60 min) does NOT block.
+  const stuck = gbMission({ createdAtMs: GB_NOW - 200 * 60000, backers: [{ walletIndex: 2, atMs: GB_NOW - 200 * 60000 }] });
+  assert.equal(shouldAutoStart({ ...base, missions: [stuck], nowMs: GB_NOW }).ok, true);
+  // Crew capacity exhausted today blocks.
+  const full = { dateUtc: '2026-11-11', crew: { 2: 5, 3: 5, 4: 5, 5: 5, 6: 5, 7: 5, 1: 5 }, fuelWei: {} };
+  assert.equal(shouldAutoStart({ ...base, dailyUsage: full }).ok, false);
+});
+
+test('gb: waiting mission blocks auto-start before the wait timeout', () => {
+  // Fully backed (5 backers), fill skipped by the gate, waiting for
+  // natural graduation. earliestFillMs = created + 120 (slots) + 60
+  // (hold) = +180 min; timeout is +240 min after that = +420 min.
+  const backers = [2, 3, 4, 5, 6].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 }));
+  const waiting = gbMission({ backers });
+  const base = {
+    missions: [waiting], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 7, queueLength: 3, nowMs: GB_NOW + 419 * 60000, autoUntilMs: GB_NOW + 48 * 3600000, config: GB_CONFIG,
+  };
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 419 * 60000, GB_CONFIG), false);
+  assert.equal(shouldAutoStart(base).ok, false);
+  // Exactly at the boundary (strictly greater) it still blocks.
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 420 * 60000, GB_CONFIG), false);
+  assert.equal(shouldAutoStart({ ...base, nowMs: GB_NOW + 420 * 60000 }).ok, false);
+});
+
+test('gb: waiting mission stops blocking auto-start after the wait timeout', () => {
+  const backers = [2, 3, 4, 5, 6].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 }));
+  const waiting = gbMission({ backers });
+  const base = {
+    missions: [waiting], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 7, queueLength: 3, nowMs: GB_NOW + 421 * 60000, autoUntilMs: GB_NOW + 48 * 3600000, config: GB_CONFIG,
+  };
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 421 * 60000, GB_CONFIG), true);
+  assert.equal(shouldAutoStart(base).ok, true);
+});
+
+test('gb: wait timeout does not apply to a mission with backer slots pending', () => {
+  // 3 backers only — slots pending. The wait rule never fires for it,
+  // even far past earliestFillMs; only backingStuck governs it.
+  const partial = gbMission({ backers: [2, 3, 4].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 })) });
+  const base = {
+    missions: [partial], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 7, queueLength: 3, nowMs: GB_NOW + 100 * 60000, autoUntilMs: GB_NOW + 48 * 3600000, config: GB_CONFIG,
+  };
+  assert.equal(backingWaitTimedOut(partial, GB_NOW + 100 * 60000, GB_CONFIG), false);
+  assert.equal(backingWaitTimedOut(partial, GB_NOW + 500 * 60000, GB_CONFIG), false);
+  // Not stuck yet (slot 3 due at +90, only 10 min overdue) — still blocks.
+  assert.equal(shouldAutoStart(base).ok, false);
+});
+
+test('gb: timed-out waiting mission still gets its sells when it graduates later', () => {
+  // The timed-out mission keeps waiting in state; when it eventually
+  // graduates the runner marks it 'filled' and its sells are due at
+  // filledAtMs + sellDelayMin — exactly like MoonPanda's sells running
+  // while TurboFrog was backing.
+  const backers = [2, 3, 4, 5, 6].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 }));
+  const filled = gbMission({ backers, status: 'filled', filledAtMs: GB_NOW + 500 * 60000, filledEthWei: '0' });
+  assert.equal(backingWaitTimedOut(filled, GB_NOW + 500 * 60000, GB_CONFIG), false);
+  const actions = dueActions(filled, GB_NOW + 500 * 60000 + 70 * 60000, GB_CONFIG);
+  assert.equal(actions.filter((a) => a.type === 'fill').length, 0);
+  assert.equal(actions.filter((a) => a.type === 'sell').length, 5);
+});
+
+test('gb: wait timeout defaults to 240 min when config omits it', () => {
+  const { backingWaitTimeoutMin: _omit, ...cfg } = GB_CONFIG;
+  const backers = [2, 3, 4, 5, 6].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 }));
+  const waiting = gbMission({ backers });
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 419 * 60000, cfg), false);
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 421 * 60000, cfg), true);
+});
+
+test('gb: wait timeout disabled when backingWaitTimeoutMin is 0', () => {
+  const cfg = { ...GB_CONFIG, backingWaitTimeoutMin: 0 };
+  const backers = [2, 3, 4, 5, 6].map((w, i) => ({ walletIndex: w, atMs: GB_NOW + i * 30 * 60000 }));
+  const waiting = gbMission({ backers });
+  assert.equal(backingWaitTimedOut(waiting, GB_NOW + 1000 * 60000, cfg), false);
+});
+
+test('gb: daily usage resets when the UTC date changes', () => {
+  const usage = { dateUtc: '2026-11-10', crew: { 2: 5 }, fuelWei: { 2: '100' } };
+  const fresh = dailyUsageFor(usage, new Date(Date.UTC(2026, 10, 11)));
+  assert.deepEqual(fresh, { dateUtc: '2026-11-11', crew: {}, fuelWei: {} });
+});
+
+test('chain: reserves quote follows the constant-product formula (0.3% fee)', () => {
+  // amountIn 1000, reserves 100000/50000, fee 30 bps -> 493 (floor).
+  assert.equal(
+    amountOutForReserves({ amountIn: 1000n, reserveIn: 100000n, reserveOut: 50000n, feeBps: 30 }),
+    493n,
+  );
+  // Zero fee -> amountIn*reserveOut/(reserveIn+amountIn) = 495 (floor).
+  assert.equal(
+    amountOutForReserves({ amountIn: 1000n, reserveIn: 100000n, reserveOut: 50000n, feeBps: 0 }),
+    495n,
+  );
+  // A tiny sell against deep reserves returns almost the spot amount.
+  assert.equal(
+    amountOutForReserves({ amountIn: 1n, reserveIn: 1000000000n, reserveOut: 1000000000n, feeBps: 30 }),
+    0n,
+  );
+});
+
+test('writes: router sell request encodes swapExactTokensForNative', () => {
+  const req = buildRouterSellRequest({
+    token: '0x0000000000000000000000000000000000000001',
+    amountIn: 1000n,
+    minOut: 900n,
+    to: '0xbF359a64dF4E37f0D5817a2C700e592016425501',
+    deadline: 1794364800,
+  });
+  assert.equal(req.to, '0x21BbD201c69d0091707d0367D3AD6875cEc150e1');
+  assert.equal(req.value, 0n);
+  const iface = new ethers.Interface(['function swapExactTokensForNative(address token, uint256 amountIn, uint256 minOut, address to, uint256 deadline) returns (uint256 amountOut)']);
+  assert.equal(req.data, iface.encodeFunctionData('swapExactTokensForNative', ['0x0000000000000000000000000000000000000001', 1000n, 900n, '0xbF359a64dF4E37f0D5817a2C700e592016425501', 1794364800n]));
+  assert.throws(() => buildRouterSellRequest({ token: '0x0000000000000000000000000000000000000001', amountIn: 1n, minOut: 1n, to: '0xbF359a64dF4E37f0D5817a2C700e592016425501', deadline: 0 }), /Invalid deadline/);
+});
+
+// ---- Sniper (src/tzero/sniper.mjs) ----
+
+const SNIPER_CONFIG = {
+  enabled: true,
+  buyEth: '0.01',
+  maxBuysPerDayUtc: 3,
+  maxProgressBps: 2000,
+  maxAgeMin: 10,
+  minDistinctBuyers: 2,
+  sniperWallet: 1,
+  slippageBps: 100,
+  gasReserveEth: '0.002',
+};
+const SNIPER_NOW = Date.UTC(2026, 10, 11, 10, 0, 0); // 10:00:00 UTC
+const SNIPER_TOKEN = '0x1111111111111111111111111111111111111111';
+const SNIPER_TOKEN2 = '0x2222222222222222222222222222222222222222';
+
+function sniperFeedItem(overrides = {}) {
+  return {
+    token: SNIPER_TOKEN,
+    symbol: 'NEW',
+    actor: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    kind: 'buy',
+    timestamp: Math.floor(SNIPER_NOW / 1000) - 60,
+    txHash: '0xabc',
+    ...overrides,
+  };
+}
+
+test('sniper: config validation rejects missing/out-of-range values, never defaults', () => {
+  assert.deepEqual(validateSniperConfig(SNIPER_CONFIG), []);
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, enabled: false }).some((e) => /enabled/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, buyEth: undefined }).some((e) => /buyEth/.test(e)));
+  // Dust size (the original 0.00009 test size) earns 0 points — rejected.
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, buyEth: '0.00009' }).some((e) => /0.0005/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxProgressBps: 10001 }).some((e) => /maxProgressBps/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, sniperWallet: 21 }).some((e) => /sniperWallet/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, slippageBps: 5 }).some((e) => /slippageBps/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: 0 }).some((e) => /maxBuysPerDayUtc/.test(e)));
+  assert.ok(validateSniperConfig(null).length > 0);
+});
+
+test('sniper: first-seen tracking keeps the earliest sighting per token', () => {
+  const seen = firstSeenFromFeed([
+    sniperFeedItem({ timestamp: Math.floor(SNIPER_NOW / 1000) - 60 }),
+    sniperFeedItem({ timestamp: Math.floor(SNIPER_NOW / 1000) - 300 }),
+    sniperFeedItem({ token: SNIPER_TOKEN2, timestamp: Math.floor(SNIPER_NOW / 1000) - 10 }),
+    { token: 'not-an-address', kind: 'buy', timestamp: 1 },
+    { kind: 'buy', timestamp: 1 },
+  ]);
+  assert.equal(Object.keys(seen).length, 2);
+  assert.equal(seen[SNIPER_TOKEN.toLowerCase()].firstSeenMs, SNIPER_NOW - 300000);
+  assert.equal(seen[SNIPER_TOKEN2.toLowerCase()].firstSeenMs, SNIPER_NOW - 10000);
+  const pruned = pruneSeen(seen, SNIPER_NOW, 4 * 60000); // 5-min-old entry drops out, 10s-old stays
+  assert.equal(Object.keys(pruned).length, 1);
+  assert.ok(pruned[SNIPER_TOKEN2.toLowerCase()]);
+});
+
+test('sniper: distinct buyers counts only buy actors, case-insensitive', () => {
+  const buyers = distinctBuyers([
+    sniperFeedItem({ actor: '0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }),
+    sniperFeedItem({ actor: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+    sniperFeedItem({ actor: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', kind: 'sell' }),
+    sniperFeedItem({ actor: '0xcccccccccccccccccccccccccccccccccccccccc' }),
+  ], SNIPER_TOKEN);
+  assert.equal(buyers.size, 2);
+  const traders = distinctTraders([
+    { trader: '0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },
+    { trader: '0xdddddddddddddddddddddddddddddddddddddddd' },
+  ]);
+  assert.equal(traders.size, 2);
+});
+
+test('sniper: candidate filter enforces age, progress, buyers, exclusions, caps', () => {
+  const base = {
+    token: SNIPER_TOKEN,
+    firstSeenMs: SNIPER_NOW - 60000,
+    progressBps: 1500,
+    distinctBuyerCount: 2,
+    nowMs: SNIPER_NOW,
+    config: SNIPER_CONFIG,
+    exclusions: new Set([T0_TOKEN.toLowerCase()]),
+    boughtTokens: new Set(),
+    buysTodayCount: 0,
+  };
+  assert.deepEqual(isCandidate(base), { ok: true });
+  assert.match(isCandidate({ ...base, firstSeenMs: SNIPER_NOW - 11 * 60000 }).reason, /too old/);
+  assert.match(isCandidate({ ...base, progressBps: 2000 }).reason, /progress/);
+  assert.match(isCandidate({ ...base, progressBps: null }).reason, /no on-chain progress/);
+  assert.match(isCandidate({ ...base, distinctBuyerCount: 1 }).reason, /distinct buyers/);
+  assert.match(isCandidate({ ...base, token: T0_TOKEN }).reason, /excluded/);
+  assert.match(isCandidate({ ...base, boughtTokens: new Set([SNIPER_TOKEN.toLowerCase()]) }).reason, /already bought/);
+  assert.match(isCandidate({ ...base, buysTodayCount: 3 }).reason, /daily buy cap/);
+});
+
+test('sniper: null daily buy cap means no cap — 24/7 until TGE (user 2026-11-11)', () => {
+  assert.deepEqual(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: null }), []);
+  assert.deepEqual(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: undefined }), []);
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: 0 }).some((e) => /maxBuysPerDayUtc/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: 2.5 }).some((e) => /maxBuysPerDayUtc/.test(e)));
+  const base = {
+    token: SNIPER_TOKEN,
+    firstSeenMs: SNIPER_NOW - 60000,
+    progressBps: 1000,
+    distinctBuyerCount: 2,
+    nowMs: SNIPER_NOW,
+    config: { ...SNIPER_CONFIG, maxBuysPerDayUtc: null },
+    exclusions: new Set(),
+    boughtTokens: new Set(),
+    buysTodayCount: 99,
+  };
+  assert.deepEqual(isCandidate(base), { ok: true });
+});
+
+test('sniper: selectCandidates ranks by first-seen (oldest first)', () => {
+  const seen = {
+    [SNIPER_TOKEN.toLowerCase()]: { token: SNIPER_TOKEN, symbol: 'NEW', firstSeenMs: SNIPER_NOW - 300000 },
+    [SNIPER_TOKEN2.toLowerCase()]: { token: SNIPER_TOKEN2, symbol: 'NEW2', firstSeenMs: SNIPER_NOW - 60000 },
+  };
+  const out = selectSniperCandidates({
+    seen,
+    progressByToken: { [SNIPER_TOKEN.toLowerCase()]: 1000, [SNIPER_TOKEN2.toLowerCase()]: 500 },
+    buyersByToken: { [SNIPER_TOKEN.toLowerCase()]: 3, [SNIPER_TOKEN2.toLowerCase()]: 2 },
+    nowMs: SNIPER_NOW,
+    config: SNIPER_CONFIG,
+    exclusions: new Set([T0_TOKEN.toLowerCase()]),
+    boughtTokens: new Set(),
+    buysTodayCount: 0,
+  });
+  assert.deepEqual(out.map((c) => c.symbol), ['NEW', 'NEW2']);
+  // One slot left: only the oldest candidate is returned.
+  const one = selectSniperCandidates({
+    seen,
+    progressByToken: { [SNIPER_TOKEN.toLowerCase()]: 1000, [SNIPER_TOKEN2.toLowerCase()]: 500 },
+    buyersByToken: { [SNIPER_TOKEN.toLowerCase()]: 3, [SNIPER_TOKEN2.toLowerCase()]: 2 },
+    nowMs: SNIPER_NOW,
+    config: SNIPER_CONFIG,
+    exclusions: new Set([T0_TOKEN.toLowerCase()]),
+    boughtTokens: new Set(),
+    buysTodayCount: 2,
+  });
+  assert.deepEqual(one.map((c) => c.symbol), ['NEW']);
+});
+
+test('sniper: exit schedule never holds past graduation+6h', () => {
+  const fresh = { token: SNIPER_TOKEN, boughtAtMs: SNIPER_NOW - 60000, graduatedAtMs: null, soldBps: 0, status: 'open' };
+  assert.deepEqual(exitActionsFor(fresh, SNIPER_NOW, false), []);
+  // Graduated, nothing sold -> sell half via router.
+  const grad = { ...fresh, graduatedAtMs: SNIPER_NOW };
+  assert.equal(exitActionsFor(grad, SNIPER_NOW, true)[0].type, 'sell-half-router');
+  // Half sold, <2h after graduation -> nothing due.
+  const half = { ...grad, soldBps: 5000 };
+  assert.deepEqual(exitActionsFor(half, SNIPER_NOW + 60 * 60000, true), []);
+  // Half sold, >=2h -> sell the rest.
+  assert.equal(exitActionsFor(half, SNIPER_NOW + 121 * 60000, true)[0].type, 'sell-rest-router');
+  // Half sold, >=6h -> force-sell (beats the 2h rest sell).
+  assert.equal(exitActionsFor(half, SNIPER_NOW + 361 * 60000, true)[0].type, 'force-sell-router');
+  // Not graduated 4h after buy -> cut loss back on the curve.
+  const stale = { ...fresh, boughtAtMs: SNIPER_NOW - 241 * 60000 };
+  assert.equal(exitActionsFor(stale, SNIPER_NOW, false)[0].type, 'cut-loss-curve');
+  assert.deepEqual(exitActionsFor(stale, SNIPER_NOW - 60 * 60000, false), []);
+  // Closed / fully sold -> nothing.
+  assert.deepEqual(exitActionsFor({ ...grad, soldBps: 10000, status: 'closed' }, SNIPER_NOW, true), []);
+});
+
+test('sniper: P&L math (buy cost incl. gas vs sell proceeds)', () => {
+  const pos = {
+    buyEthWei: '10000000000000000', // 0.01 ETH
+    buyGasWei: '100000000000000', // 0.0001 ETH
+    sells: [
+      { nativeOutWei: '8000000000000000', gasWei: '50000000000000' },
+      { nativeOutWei: '4000000000000000', gasWei: '50000000000000' },
+    ],
+  };
+  const pnl = positionPnl(pos);
+  // Received 0.012 - sell gas 0.0001 - buy cost 0.0101 = +0.0018 ETH.
+  assert.equal(pnl.netWei, 1800000000000000n);
+  assert.equal(pnl.netEth, '0.0018');
+  const sum = summarizePnl([pos, { ...pos, status: 'open', sells: [] }]);
+  assert.equal(sum.count, 2);
+  assert.equal(sum.open, 1);
+  // Second position: -0.0101 ETH. Total net: 0.0018 - 0.0101 = -0.0083.
+  assert.equal(sum.netEth, '-0.0083');
+});
+
+test('sniper: points estimate at 0.01 ETH is 160 (crew 150 UNVERIFIED + fuel 10)', () => {
+  const est = estimateSniperPoints('0.01');
+  assert.equal(est.crew, 150);
+  assert.equal(est.crewUnverified, true);
+  assert.equal(est.fuel, 10);
+  assert.equal(est.total, 160);
+});
+
+test('sniper: daily state resets buys on UTC date change but keeps seen/positions', () => {
+  const old = {
+    version: 1,
+    dateUtc: '2026-11-10',
+    buysToday: 3,
+    seen: { [SNIPER_TOKEN.toLowerCase()]: { token: SNIPER_TOKEN, firstSeenMs: 1 } },
+    positions: [{ token: SNIPER_TOKEN }],
+  };
+  const fresh = sniperStateFor(old, new Date(Date.UTC(2026, 10, 11)));
+  assert.equal(fresh.dateUtc, '2026-11-11');
+  assert.equal(fresh.buysToday, 0);
+  assert.equal(Object.keys(fresh.seen).length, 1);
+  assert.equal(fresh.positions.length, 1);
+});
+
+test('sniper: own-token exclusions cover $T0 + GB missions', () => {
+  const excl = ownTokenExclusions(
+    { missions: [{ token: '0x52dd6e003b73732be9e3D6C0ACfC4bcdD59DcfDE' }] },
+    { queue: [{ token: '0x9999999999999999999999999999999999999999' }] },
+  );
+  assert.ok(excl.has(T0_TOKEN.toLowerCase()));
+  assert.ok(excl.has('0x52dd6e003b73732be9e3d6c0acfc4bcdd59dcfde'));
+  assert.ok(excl.has('0x9999999999999999999999999999999999999999'));
+  assert.equal(excl.has(SNIPER_TOKEN.toLowerCase()), false);
+});
+
+// ---- Market maker monitor (src/tzero/mm.mjs) ----
+
+const MM_NOW = Date.UTC(2026, 10, 11, 10, 0, 0);
+
+function mmTrades(n, startAgoMin = 5) {
+  return Array.from({ length: n }, (_, i) => ({ timestamp: Math.floor((MM_NOW - (startAgoMin + i) * 60000) / 1000), side: 'buy' }));
+}
+
+function mmCandles({ high, low, close }) {
+  return [
+    { time: 1, open: 100, high, low, close: 100 },
+    { time: 2, open: 100, high, low, close },
+  ];
+}
+
+test('mm: tradesLastHour counts only the last 60 minutes', () => {
+  const { count, lastTradeMs } = tradesLastHour([
+    { timestamp: Math.floor((MM_NOW - 30 * 60000) / 1000) },
+    { timestamp: Math.floor((MM_NOW - 59 * 60000) / 1000) },
+    { timestamp: Math.floor((MM_NOW - 61 * 60000) / 1000) },
+    { timestamp: Math.floor((MM_NOW - 300 * 60000) / 1000) },
+  ], MM_NOW);
+  assert.equal(count, 2);
+  assert.equal(lastTradeMs, MM_NOW - 30 * 60000);
+});
+
+test('mm: candleRange reads 1h high/low/last close, null on empty', () => {
+  assert.equal(candleRange([]), null);
+  assert.deepEqual(candleRange(mmCandles({ high: 110, low: 90, close: 99 })), { high: 110, low: 90, lastClose: 99, count: 2 });
+});
+
+test('mm: signal rules in order — stopped, paused, dip, rally, hold', () => {
+  const base = { nowMs: MM_NOW, config: { ...MM_DEFAULTS } };
+  // No trades at all -> stopped.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: [] }).signal, 'stopped');
+  // Last trade 3h ago -> stopped (even with 5+ trades in the list, all old).
+  const oldTrades = Array.from({ length: 6 }, (_, i) => ({ timestamp: Math.floor((MM_NOW - (130 + i) * 60000) / 1000) }));
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: oldTrades }).signal, 'stopped');
+  // 4 trades/h -> paused (below the 5-trade minimum).
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: mmTrades(4) }).signal, 'paused');
+  // Dip: close 99 vs high 110 = 10% below -> would-buy.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: mmTrades(6) }).signal, 'would-buy');
+  // Rally: close 99 vs low 90 = 10% above -> would-sell.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 90, close: 99 }), trades: mmTrades(6) }).signal, 'would-sell');
+  // Flat: dip 1%, rally 1% -> hold.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 98, close: 99 }), trades: mmTrades(6) }).signal, 'hold');
+  // Volume but no candles -> no-data.
+  assert.equal(signalFor({ ...base, candles: [], trades: mmTrades(6) }).signal, 'no-data');
+});
+
+test('mm: watchlist comes from GB state, deduped', () => {
+  const list = watchlistFromGb({
+    missions: [
+      { token: '0x52dd6e003b73732be9e3D6C0ACfC4bcdD59DcfDE', symbol: 'CHICAT', status: 'done' },
+      { token: '0x52dd6e003b73732be9e3d6c0acfc4bcdd59dcfde', symbol: 'CHICAT', status: 'done' },
+      { token: 'not-an-address', symbol: 'BAD' },
+    ],
+  });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].symbol, 'CHICAT');
+});

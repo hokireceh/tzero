@@ -1,0 +1,627 @@
+// Sniper runner: trace NEW tokens from other users via the live trade
+// feed (GET /api/feed) and buy tiny amounts early, with strict exit
+// discipline so we never become exit liquidity.
+// Usage:
+//   node scripts/sniper.mjs scan [--live]   — one scan (dry-run by default)
+//   node scripts/sniper.mjs points          — check the sniper wallet's
+//     /api/points (provisional) — the crew +150 check for outside missions
+// DRY-RUN BY DEFAULT. Live needs enabled:true in config/sniper.json AND
+// --live. State lives in state/sniper.json (first-seen map + positions +
+// daily buy count). A dry-run scan sends NO transaction and writes no
+// live state changes beyond first-seen tracking.
+// Buy size (user-delegated, 2026-11-11): 0.01 ETH/token, max 3/day (UTC),
+// wallet #1 only. Exits on every scan (PROFIT-FIRST, user 2026-11-11
+// 21:45 WIB — sniper is for profit, points come from GB): take-profit
+// sells 50% at +50% vs buy cost, stop-loss sells 100% at -30% vs
+// remaining cost (curve before graduation, router after); backstops:
+// 50% at graduation via the router, remaining 50% at graduation+2h; not
+// graduated within 4h of buy -> sell 100% back on the curve; force-sell
+// any remainder at graduation+6h. The 60-min fuel hold never gates selling.
+// Private keys are never printed.
+import { ethers } from 'ethers';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { RPC_URL, CONTRACTS } from '../src/tzero/config.mjs';
+import { loadEnv } from '../src/tzero/env.mjs';
+import { getFeed, getMission, getMissionTrades } from '../src/tzero/api.mjs';
+import { getPointsFor } from '../src/tzero/points.mjs';
+import {
+  erc20,
+  getCurve,
+  getProgressBps,
+  quoteBuy,
+  quoteSell,
+  quoteSellFromReserves,
+} from '../src/tzero/chain.mjs';
+import { computeMinOut } from '../src/tzero/autofuel.mjs';
+import {
+  LIFTOFF_GAS_LIMIT,
+  broadcast,
+  buildApproveRequest,
+  buildBuyRequest,
+  buildRouterSellRequest,
+  buildSellRequest,
+} from '../src/tzero/writes.mjs';
+import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
+import {
+  buyWeiOf,
+  dailyLossLimitReached,
+  distinctBuyers,
+  distinctTraders,
+  estimateSniperPoints,
+  exitActionsFor,
+  firstSeenFromFeed,
+  gbPatternBuy,
+  isCrewToken,
+  isOrSeriesSymbol,
+  lastTradeMsExcludingBuy,
+  maxHolderShareBps,
+  maxProgressBpsFor,
+  maxSellFracBps,
+  nextSniperWalletIndex,
+  ownTokenExclusions,
+  positionPnl,
+  pruneSeen,
+  sniperStateFor,
+  summarizePnl,
+  todayUtc,
+  validateSniperConfig,
+} from '../src/tzero/sniper.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const configPath = join(root, 'config', 'sniper.json');
+const statePath = join(root, 'state', 'sniper.json');
+const gbStatePath = join(root, 'state', 'gb.json');
+const gbQueuePath = join(root, 'state', 'gb-queue.json');
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withRetry(fn, attempts = 5) {
+  let delay = 500;
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err?.error?.message ?? err?.message ?? '';
+      const rateLimited =
+        err?.error?.code === -32007 || /request limit|rate limit|429|too many requests/i.test(msg);
+      if (!rateLimited || i === attempts - 1) throw err;
+      await sleep(delay + Math.random() * 200);
+      delay *= 2;
+    }
+  }
+}
+
+function loadJson(path, fallback) {
+  if (!existsSync(path)) return fallback;
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+function saveJson(path, obj) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(obj, null, 2)}\n`);
+}
+
+function parseArgs(argv) {
+  return { command: argv[0] ?? 'scan', live: argv.includes('--live') };
+}
+
+/** ETH proceeds of a sell tx from the wallet's balance delta + gas cost. */
+async function sellProceeds(provider, walletAddress, balanceBeforeWei, receipt) {
+  const balanceAfterWei = await withRetry(() => provider.getBalance(walletAddress));
+  const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
+  return { nativeOutWei: balanceAfterWei - balanceBeforeWei + gasWei, gasWei };
+}
+
+async function ensureAllowance(provider, signer, token, spender, amountWei, live) {
+  const allowance = await withRetry(() => erc20(token, provider).allowance(signer.address, spender));
+  if (allowance >= amountWei) return null;
+  if (!live) {
+    // eslint-disable-next-line no-console
+    console.log(`  [dry-run] would approve ${spender} for ${ethers.formatEther(amountWei)} of ${token}.`);
+    return null;
+  }
+  const tx = await broadcast(buildApproveRequest({ token, spender, amountWei }), { confirm: true, signer });
+  const receipt = await tx.wait(1);
+  if (receipt.status !== 1) throw new Error(`Approve reverted: ${tx.hash}`);
+  return tx.hash;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const config = loadJson(configPath, {});
+  const env = loadEnv(root);
+  const slots = listWalletSlots(env);
+  const slotByIndex = new Map(slots.map((s) => [s.index, s]));
+  const provider = new ethers.JsonRpcProvider(RPC_URL, 84532, { staticNetwork: true });
+  const chainId = await withRetry(() => provider.send('eth_chainId', []));
+  if (chainId !== '0x14a34') throw new Error(`Wrong chain: ${chainId}, expected Base Sepolia 0x14a34`);
+
+  // ---- points command: check the points of every wallet that holds a
+  // sniper position (positions rotate across wallets since 2026-11-11, so
+  // there is no single sniper wallet anymore). Falls back to the config
+  // wallet when no positions exist yet.
+  // This is the crew +150 verification for outside missions: after the
+  // first sniped mission liftoffs, the sniper wallet should show +150
+  // crew (UNVERIFIED — the rule was recorded in a GB context).
+  if (args.command === 'points') {
+    const sniperState = sniperStateFor(loadJson(statePath, null));
+    const indices = [...new Set((sniperState.positions ?? []).map((p) => p.walletIndex ?? (config.sniperWallet ?? 1)))];
+    if (indices.length === 0) indices.push(config.sniperWallet ?? 1);
+    for (const idx of indices) {
+      const wallet = slotByIndex.get(idx);
+      if (!wallet) throw new Error(`Sniper wallet #${idx} not found in .env`);
+      const points = await getPointsFor(wallet.address);
+      // eslint-disable-next-line no-console
+      console.log(`Sniper wallet #${idx} (${wallet.address}):`);
+      // eslint-disable-next-line no-console
+      console.log(JSON.stringify(points, null, 2));
+    }
+    // eslint-disable-next-line no-console
+    console.log('NOTE: crew +150 for OUTSIDE (non-GB) missions is UNVERIFIED. After a sniped mission liftoffs, compare this total with the pre-liftoff total: +160 pts (150 crew + 10 fuel @ 0.01 ETH) confirms crew applies to outside missions; +10 pts only means crew does NOT apply.');
+    return;
+  }
+  if (args.command !== 'scan') throw new Error(`Unknown command: ${args.command} (use scan|points)`);
+
+  // Run lock (user, 2026-11-11: scans every 1 min — never let two scans
+  // overlap and double-buy). A lock younger than 90s skips this scan; a
+  // stale lock is ignored so a crashed scan cannot block later scans.
+  // Released on process exit (normal or error); SIGKILL is covered by TTL.
+  const lockPath = join(root, 'state', 'sniper.lock');
+  const lockTtlMs = 90000;
+  try {
+    if (Date.now() - statSync(lockPath).mtimeMs < lockTtlMs) {
+      // eslint-disable-next-line no-console
+      console.log('Previous sniper scan still running — skipping this scan.');
+      return;
+    }
+  } catch { /* no lock file — proceed */ }
+  mkdirSync(join(root, 'state'), { recursive: true });
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, atMs: Date.now() }));
+  process.on('exit', () => { try { unlinkSync(lockPath); } catch { /* already gone */ } });
+
+  const errors = validateSniperConfig(config);
+  const live = args.live && config.enabled === true;
+  if (args.live && !live) {
+    throw new Error(
+      `Sniper refused (live):\n- ${errors.length > 0 ? errors.join('\n- ') : 'config.enabled is not true in config/sniper.json'}`,
+    );
+  }
+  if (!live && errors.length > 0) {
+    // eslint-disable-next-line no-console
+    console.log(`Dry-run note — config incomplete, nothing would be bought:\n- ${errors.join('\n- ')}`);
+  }
+  const buyWei = errors.length > 0 ? 0n : buyWeiOf(config);
+  const reserveWei = ethers.parseEther(String(config.gasReserveEth ?? '0.002'));
+  // Sniper wallets rotate round-robin across ALL funded wallets (user,
+  // 2026-11-11: "semuanya muter bulat"). Funded = balance covers a buy +
+  // gas reserve, checked on-chain once per scan (same rule as the GB
+  // runner). The rotation anchor lives in state (lastSniperWalletIndex)
+  // and advances only on a successful live buy.
+  const fundedIndices = [];
+  for (const slot of slots) {
+    const bal = await withRetry(() => provider.getBalance(slot.address));
+    if (bal >= buyWei + reserveWei) fundedIndices.push(slot.index);
+    await sleep(200);
+  }
+  const walletFor = (index) => {
+    const slot = slotByIndex.get(index);
+    if (!slot) throw new Error(`Sniper wallet #${index} not found in .env`);
+    return {
+      slot,
+      signer: live ? new ethers.Wallet(env[slotKeys(index).privateKeyKey], provider) : null,
+    };
+  };
+
+  const nowMs = Date.now();
+  const state = sniperStateFor(loadJson(statePath, null));
+  const boughtTokens = new Set((state.positions ?? []).map((p) => p.token.toLowerCase()));
+  const exclusions = ownTokenExclusions(loadJson(gbStatePath, {}), loadJson(gbQueuePath, {}));
+
+  // ---- 1. Detection: merge the live trade feed into first-seen tracking.
+  const feed = await getFeed();
+  const feedItems = feed.items ?? [];
+  state.seen = pruneSeen(
+    firstSeenFromFeed(feedItems, state.seen),
+    nowMs,
+    (config.maxAgeMin ?? 10) * 60000 + 10 * 60000,
+  );
+  // eslint-disable-next-line no-console
+  console.log(`Feed: ${feedItems.length} items, tracking ${Object.keys(state.seen).length} first-seen tokens.`);
+
+  // ---- 2. Candidates: cheap filters first (age / exclusion / buyers),
+  // then the on-chain progress re-check (API progress can lag the chain).
+  const candidates = [];
+  const rejected = [];
+  for (const [key, entry] of Object.entries(state.seen)) {
+    const ageMin = (nowMs - entry.firstSeenMs) / 60000;
+    if (ageMin > (config.maxAgeMin ?? 10)) continue;
+    if (exclusions.has(key)) continue;
+    if (boughtTokens.has(key)) continue;
+    let buyers = distinctBuyers(feedItems, key);
+    let missionTrades = null;
+    if (buyers.size < (config.minDistinctBuyers ?? 2)) {
+      // Fall back to the mission's trade list (the feed only holds 40 items).
+      try {
+        const res = await getMissionTrades(entry.token, { limit: 100 });
+        missionTrades = res.trades ?? [];
+        for (const t of distinctTraders(missionTrades, key)) buyers.add(t);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.log(`  ${entry.symbol ?? entry.token}: trades lookup failed (${err.message}) — using feed buyers only.`);
+      }
+    }
+    // GB-pattern bypass (user, 2026-11-12: disrupt other crews' GBs —
+    // a GB token in its first 10 min has only its slot-0 buyer, so it can
+    // never pass minDistinctBuyers: 2). A single buyer whose total buy is
+    // GB-sized (default 0.01-0.05 ETH) and who is NOT the creator counts
+    // as a GB-pattern candidate. Fail-closed: creator check failing
+    // rejects the candidate. The 30-min no-trade exit caps the downside
+    // (~-0.001 ETH) if the crew never follows.
+    let gbPattern = false;
+    if (buyers.size < (config.minDistinctBuyers ?? 2)) {
+      let gbReject = null;
+      if (config.gbPatternSingleBuyer !== false && missionTrades !== null) {
+        const gb = gbPatternBuy({
+          trades: missionTrades,
+          minEthWei: ethers.parseEther(String(config.gbPatternBuyEthMin ?? '0.01')),
+          maxEthWei: ethers.parseEther(String(config.gbPatternBuyEthMax ?? '0.05')),
+        });
+        if (gb) {
+          try {
+            const mission = await getMission(entry.token);
+            const creator = String(mission?.mission?.creator ?? '').toLowerCase();
+            if (creator && creator !== gb.buyer) gbPattern = true;
+            else if (!creator) gbReject = 'GB-pattern buyer check failed (no creator in mission data)';
+            else gbReject = 'single buyer is the creator, not a GB backer';
+          } catch (err) {
+            gbReject = `GB-pattern creator check failed (${err.message})`;
+          }
+        }
+      }
+      if (!gbPattern) {
+        rejected.push(`${entry.symbol ?? key}: ${gbReject ?? `only ${buyers.size} distinct buyers (min ${config.minDistinctBuyers ?? 2})`}`);
+        continue;
+      }
+    }
+    // Holder check (user, 2026-11-11 — sniper v2): no single holder may
+    // own >= maxHolderShareBps (default 3000 = 30%) of the tokens sold —
+    // a whale can dump on us before the 75% progress exit. Fail-closed:
+    // when the trade list cannot be fetched, the candidate is skipped.
+    // Skipped for GB-pattern candidates: a single buyer owns 100% by
+    // construction — the holder-SELL check below is the guard there.
+    if (missionTrades === null) {
+      try {
+        const res = await getMissionTrades(entry.token, { limit: 100 });
+        missionTrades = res.trades ?? [];
+      } catch (err) {
+        rejected.push(`${entry.symbol ?? key}: holder check failed, trades lookup failed (${err.message})`);
+        continue;
+      }
+    }
+    let holderShareBps = null;
+    if (!gbPattern) {
+      holderShareBps = maxHolderShareBps({ trades: missionTrades });
+      if (holderShareBps === null) {
+        rejected.push(`${entry.symbol ?? key}: holder check failed, no buy trades found`);
+        continue;
+      }
+      if (holderShareBps >= (config.maxHolderShareBps ?? 3000)) {
+        rejected.push(`${entry.symbol ?? key}: largest holder owns ${holderShareBps / 100}% of sold tokens (max ${config.maxHolderShareBps ?? 3000} bps)`);
+        continue;
+      }
+    }
+    // Holder-SELL check (user, 2026-11-12: if a significant holder has
+    // already sold > maxSellFracBps (default 2000 = 20%) of their own
+    // buys, don't enter). The wallet is TAGGED in state.flaggedWallets
+    // (informational only — never a cross-token blacklist; a wallet
+    // dumping token A says nothing about token B, and the user's own
+    // guard wallet is the most frequent early flipper).
+    const sell = maxSellFracBps({ trades: missionTrades });
+    if (sell && sell.worstBps > (config.maxSellFracBps ?? 2000)) {
+      rejected.push(`${entry.symbol ?? key}: holder ${sell.trader.slice(0, 10)}… already sold ${sell.worstBps / 100}% of their buys (max ${((config.maxSellFracBps ?? 2000) / 100)}%)`);
+      state.flaggedWallets ??= {};
+      const flag = state.flaggedWallets[sell.trader] ?? { count: 0, tokens: [], firstSeenMs: nowMs };
+      flag.count += 1;
+      flag.lastSeenMs = nowMs;
+      flag.lastSellFracBps = sell.worstBps;
+      if (!flag.tokens.includes(entry.token)) flag.tokens.push(entry.token);
+      state.flaggedWallets[sell.trader] = flag;
+      continue;
+    }
+    // OR-crew watch (user, 2026-11-12: three wallets that own / often
+    // create OR-ticker tokens). A candidate counts as crew when its symbol
+    // is OR-series OR a watched wallet is among its early traders / feed
+    // actors — crew tokens get the higher 50% progress cap even if the
+    // crew changes tickers, and are caught via cross-buys, not just
+    // creations. missionTrades is always fetched by this point (buyers
+    // fallback or holder check above), so the trader list is available.
+    const crew = isCrewToken({ symbol: entry.symbol, trades: missionTrades, feedItems, token: entry.token, watchCreators: config.watchCreators ?? [] });
+    candidates.push({ ...entry, buyers: buyers.size, holderShareBps, gbPattern, crew });
+  }
+  const checked = [];
+  const maxBuys = config.maxBuysPerDayUtc ?? null;
+  for (const c of candidates) {
+    if (maxBuys !== null && state.buysToday + checked.length >= maxBuys) {
+      rejected.push(`${c.symbol ?? c.token}: daily buy cap reached`);
+      continue;
+    }
+    let progressBps;
+    let curve;
+    try {
+      [progressBps, curve] = await Promise.all([
+        withRetry(() => getProgressBps(provider, c.token)),
+        withRetry(() => getCurve(provider, c.token)),
+      ]);
+    } catch (err) {
+      // One fresh/unindexed token must not abort the whole scan (ALICE
+      // 2026-11-11: curve() reverted with no data right after creation).
+      rejected.push(`${c.symbol ?? c.token}: on-chain check failed (${err.message}) — skipped, will retry next scan`);
+      continue;
+    }
+    if (curve.graduated || progressBps >= 10000n) {
+      rejected.push(`${c.symbol ?? c.token}: already graduated on-chain`);
+      continue;
+    }
+    const maxProgress = maxProgressBpsFor({ symbol: c.symbol, config, crew: c.crew });
+    if (Number(progressBps) >= maxProgress) {
+      rejected.push(`${c.symbol ?? c.token}: progress ${Number(progressBps)} bps >= max ${maxProgress}${c.crew ? ' (OR-crew cap)' : isOrSeriesSymbol(c.symbol) ? ' (OR-series cap)' : ''}`);
+      continue;
+    }
+    checked.push({ ...c, progressBps: Number(progressBps) });
+  }
+  checked.sort((a, b) => a.firstSeenMs - b.firstSeenMs);
+  for (const r of rejected) {
+    // eslint-disable-next-line no-console
+    console.log(`  skip: ${r}`);
+  }
+
+  // ---- 3. Buys.
+  // Daily loss guard (user, 2026-11-11): max 5% of the sniper wallet's
+  // balance lost per UTC day (config.maxDailyLossBps, default 500). When
+  // reached, no new buys this scan — exits still run below. With rotation,
+  // the guard measures 5% of the wallet that would take the NEXT buy (the
+  // wallet at risk); realized loss is across all sniper positions.
+  const nextBuyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
+  const nextBuyWallet = nextBuyIndex === null ? null : slotByIndex.get(nextBuyIndex);
+  const lossGuard = dailyLossLimitReached({
+    positions: state.positions ?? [],
+    walletBalanceWei: nextBuyWallet ? await withRetry(() => provider.getBalance(nextBuyWallet.address)) : 0n,
+    maxDailyLossBps: config.maxDailyLossBps ?? 500,
+    nowMs,
+  });
+  if (lossGuard.reached) {
+    // eslint-disable-next-line no-console
+    console.log(`  DAILY LOSS LIMIT REACHED: realized ${ethers.formatEther(lossGuard.realizedNetWei)} ETH today, limit -${ethers.formatEther(lossGuard.limitWei)} ETH — no buys this scan (exits still run).`);
+  }
+  for (const c of checked) {
+    if (lossGuard.reached) {
+      // eslint-disable-next-line no-console
+      console.log(`  skip: daily loss limit reached — no buy for $${c.symbol ?? '?'}.`);
+      continue;
+    }
+    const est = estimateSniperPoints(config.buyEth ?? '0.01');
+    // eslint-disable-next-line no-console
+    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
+    // Rotation: this candidate's buy goes to the next funded wallet in
+    // turn (anchor advances only on a successful live buy).
+    const buyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
+    if (buyIndex === null) {
+      // eslint-disable-next-line no-console
+      console.log(`  skip: no funded sniper wallet available (need ${ethers.formatEther(buyWei)} + ${ethers.formatEther(reserveWei)} reserve).`);
+      continue;
+    }
+    const { slot: buySlot, signer: buySigner } = walletFor(buyIndex);
+    if (!live) {
+      // eslint-disable-next-line no-console
+      console.log(`  [dry-run] would buy ${ethers.formatEther(buyWei)} ETH with wallet #${buyIndex}.`);
+      continue;
+    }
+    const balance = await withRetry(() => provider.getBalance(buySlot.address));
+    if (balance < buyWei + reserveWei) {
+      // eslint-disable-next-line no-console
+      console.log(`  skip: wallet #${buyIndex} insufficient balance (${ethers.formatEther(balance)} ETH, need ${ethers.formatEther(buyWei)} + ${ethers.formatEther(reserveWei)} reserve).`);
+      continue;
+    }
+    const quote = await withRetry(() => quoteBuy(provider, c.token, buyWei));
+    const request = buildBuyRequest({ token: c.token, minTokensOut: computeMinOut(quote.tokensOut, config.slippageBps ?? 100), valueWei: buyWei });
+    const tokenBalBefore = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
+    const tx = await broadcast(request, { confirm: true, signer: buySigner, gasLimit: LIFTOFF_GAS_LIMIT });
+    const receipt = await tx.wait(1);
+    if (receipt.status !== 1) throw new Error(`Sniper buy reverted: ${tx.hash}`);
+    const tokenBalAfter = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
+    const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
+    state.positions.push({
+      token: c.token,
+      symbol: c.symbol ?? null,
+      walletIndex: buyIndex,
+      boughtAtMs: nowMs,
+      buyTx: tx.hash,
+      buyEthWei: buyWei.toString(),
+      buyTokensWei: (tokenBalAfter - tokenBalBefore).toString(),
+      buyGasWei: gasWei.toString(),
+      graduatedAtMs: null,
+      soldBps: 0,
+      status: 'open',
+      sells: [],
+    });
+    state.buysToday += 1;
+    state.lastSniperWalletIndex = buyIndex;
+    boughtTokens.add(c.token.toLowerCase());
+    // eslint-disable-next-line no-console
+    console.log(`  BOUGHT ${ethers.formatEther(buyWei)} ETH of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
+    await sleep(200);
+  }
+
+  // ---- 4. Exits for every open position (also in dry-run: logged only).
+  const open = (state.positions ?? []).filter((p) => p.status === 'open');
+  for (const pos of open) {
+    try {
+      // Exits sell from the wallet that bought the position (positions
+      // rotate across wallets since 2026-11-11). Old positions (wallet
+      // #1, e.g. DON/CLO/JLT) resolve to #1 — no change for them.
+      const posIndex = pos.walletIndex ?? (config.sniperWallet ?? 1);
+      const { slot: posWallet, signer: posSigner } = walletFor(posIndex);
+      const [progressBps, curve] = await Promise.all([
+        withRetry(() => getProgressBps(provider, pos.token)),
+        withRetry(() => getCurve(provider, pos.token)),
+      ]);
+      const graduated = curve.graduated || progressBps >= 10000n;
+      if (graduated && !pos.graduatedAtMs) {
+        if (live) pos.graduatedAtMs = nowMs;
+        // eslint-disable-next-line no-console
+        console.log(`  $${pos.symbol ?? pos.token} GRADUATED (first observed now). Check points after this: node scripts/sniper.mjs points`);
+      }
+      // Profit-first exits (user, 2026-11-11 21:45 WIB): value the
+      // remaining balance at the current sell price — quoteSell on the
+      // curve, reserves quote once graduated. A failed quote skips only
+      // the profit checks (currentValueWei null); time exits still run.
+      let currentValueWei = null;
+      try {
+        const quoteBal = await withRetry(() => erc20(pos.token, provider).balanceOf(posWallet.address));
+        if (quoteBal > 0n) {
+          currentValueWei = graduated
+            ? (await withRetry(() => quoteSellFromReserves(provider, pos.token, quoteBal))).amountOut
+            : (await withRetry(() => quoteSell(provider, pos.token, quoteBal))).nativeOut;
+        }
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.log(`  $${pos.symbol ?? pos.token}: value quote failed (${err.message}) — profit exits skipped this scan.`);
+      }
+      // Trade-history exits (user, 2026-11-12): no-trade (max 30 min with
+      // no transactions after our buy -> sell) and anomaly (a significant
+      // holder dumped > maxSellFracBps of their buys -> sell out
+      // immediately). One trade-list fetch per open position per scan
+      // serves both. A failed lookup skips both rules this scan (values
+      // stay undefined) — other exits still run.
+      let lastTradeMs;
+      let worstSellFracBps;
+      if (!graduated) {
+        try {
+          const res = await withRetry(() => getMissionTrades(pos.token, { limit: 100 }));
+          const posTrades = res?.trades ?? res ?? [];
+          lastTradeMs = lastTradeMsExcludingBuy({ trades: posTrades, buyTx: pos.buyTx });
+          const sell = maxSellFracBps({ trades: posTrades });
+          worstSellFracBps = sell?.worstBps;
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.log(`  $${pos.symbol ?? pos.token}: trade lookup failed (${err.message}) — no-trade/anomaly exits skipped this scan.`);
+        }
+      }
+      const actions = exitActionsFor(
+        { ...pos, graduatedAtMs: pos.graduatedAtMs ?? (graduated ? nowMs : null) },
+        nowMs,
+        graduated,
+        {
+          currentValueWei,
+          progressBps: Number(progressBps),
+          progressExitBps: config.progressExitBps ?? 7500,
+          takeProfitBps: config.takeProfitBps ?? 5000,
+          takeProfitFractionBps: config.takeProfitFractionBps ?? 5000,
+          stopLossBps: config.stopLossBps ?? 3000,
+          noTradeExitMin: config.noTradeExitMin ?? 30,
+          lastTradeMs,
+          maxSellFracBps: config.maxSellFracBps ?? 2000,
+          worstSellFracBps,
+        },
+      );
+      for (const action of actions) {
+        // eslint-disable-next-line no-console
+        console.log(`  $${pos.symbol ?? pos.token}: ${action.reason}.`);
+        if (!live) {
+          // eslint-disable-next-line no-console
+          console.log(`  [dry-run] would ${action.type} (fraction ${action.fractionBps / 100}% of balance).`);
+          continue;
+        }
+        const balBefore = await withRetry(() => provider.getBalance(posWallet.address));
+        const tokenBal = await withRetry(() => erc20(pos.token, provider).balanceOf(posWallet.address));
+        if (tokenBal === 0n) {
+          pos.soldBps = 10000;
+          pos.status = 'closed';
+          // eslint-disable-next-line no-console
+          console.log('    token balance is 0 — marking closed.');
+          continue;
+        }
+        // amountIn is a fraction of the CURRENT balance (10000 = all of it).
+        const amountIn = action.fractionBps >= 10000 ? tokenBal : (tokenBal * BigInt(action.fractionBps)) / 10000n;
+        if (amountIn === 0n) {
+          // eslint-disable-next-line no-console
+          console.log('    sell amount rounds to 0 — skipping (dust position).');
+          continue;
+        }
+        let receipt;
+        if (action.type.endsWith('-curve')) {
+          // Curve sell (launchpad.sell), including fractional take-profit
+          // sells. NOTE: whether sell() pulls tokens via transferFrom
+          // (needs approval) is UNVERIFIED from the docs; approve the
+          // launchpad first if allowance is insufficient — the same
+          // defensive pattern the GB runner uses for router sells.
+          await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.launchpad, amountIn, live);
+          const quote = await withRetry(() => quoteSell(provider, pos.token, amountIn));
+          const minOut = computeMinOut(quote.nativeOut, config.slippageBps ?? 100);
+          const tx = await broadcast(buildSellRequest({ token: pos.token, tokensIn: amountIn, minNativeOut: minOut }), { confirm: true, signer: posSigner });
+          receipt = await tx.wait(1);
+          if (receipt.status !== 1) throw new Error(`${action.type} sell reverted: ${tx.hash}`);
+          const { nativeOutWei, gasWei } = await sellProceeds(provider, posWallet.address, balBefore, receipt);
+          pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
+          pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
+          if (pos.soldBps >= 10000) pos.status = 'closed';
+          // eslint-disable-next-line no-console
+          console.log(`    ${action.type} sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
+        } else {
+          // Router sell (graduated): fraction of the current balance.
+          await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
+          const { amountOut } = await withRetry(() => quoteSellFromReserves(provider, pos.token, amountIn));
+          const minOut = (amountOut * BigInt(10000 - (config.slippageBps ?? 100))) / 10000n;
+          const deadline = Math.floor(Date.now() / 1000) + 1200;
+          const tx = await broadcast(
+            buildRouterSellRequest({ token: pos.token, amountIn, minOut, to: posWallet.address, deadline }),
+            { confirm: true, signer: posSigner },
+          );
+          receipt = await tx.wait(1);
+          if (receipt.status !== 1) throw new Error(`Router sell reverted: ${tx.hash}`);
+          const { nativeOutWei, gasWei } = await sellProceeds(provider, posWallet.address, balBefore, receipt);
+          pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
+          pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
+          if (pos.soldBps >= 10000) pos.status = 'closed';
+          // eslint-disable-next-line no-console
+          console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
+        }
+        await sleep(200);
+      }
+    } catch (err) {
+      // One position's failure must not block the others; next scan retries.
+      // eslint-disable-next-line no-console
+      console.log(`  $${pos.symbol ?? pos.token} exit failed: ${err.message} — continuing with other positions.`);
+    }
+  }
+
+  // ---- 5. Summary + state save.
+  const pnl = summarizePnl(state.positions ?? []);
+  // eslint-disable-next-line no-console
+  console.log(`P&L (all sniped positions): spent ${ethers.formatEther(pnl.spentWei)} ETH, received ${ethers.formatEther(pnl.receivedWei)} ETH, net ${pnl.netEth} ETH (${pnl.open} open, ${pnl.closed} closed).`);
+  for (const pos of state.positions ?? []) {
+    const p = positionPnl(pos);
+    // eslint-disable-next-line no-console
+    console.log(`  $${pos.symbol ?? pos.token}: ${pos.status}, net ${p.netEth} ETH (buy ${ethers.formatEther(BigInt(pos.buyEthWei ?? '0'))} + gas ${ethers.formatEther(BigInt(pos.buyGasWei ?? '0'))}, sells ${pos.sells.length}).`);
+  }
+  // Dry-run saves first-seen tracking only (positions/buysToday untouched
+  // above); live saves everything.
+  saveJson(statePath, state);
+  if (!live) {
+    // eslint-disable-next-line no-console
+    console.log('DRY-RUN — no transaction sent. State saved: first-seen tracking only (positions/buys unchanged). Re-run with --live and enabled:true to execute buys/sells.');
+  } else {
+    // eslint-disable-next-line no-console
+    console.log(`LIVE scan complete. Buys today (UTC ${todayUtc()}): ${state.buysToday}${config.maxBuysPerDayUtc == null ? ' (no daily cap)' : `/${config.maxBuysPerDayUtc}`}.`);
+  }
+}
+
+main().catch((err) => {
+  // eslint-disable-next-line no-console
+  console.error(`Sniper failed: ${err.message}`);
+  process.exit(1);
+});
