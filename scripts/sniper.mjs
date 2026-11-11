@@ -45,6 +45,7 @@ import {
   buildSellRequest,
 } from '../src/tzero/writes.mjs';
 import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
+import { sendMessage } from '../src/telegram/notify.mjs';
 import {
   buyWeiOf,
   buyWeiRange,
@@ -113,6 +114,20 @@ function saveJson(path, obj) {
 
 function parseArgs(argv) {
   return { command: argv[0] ?? 'scan', live: argv.includes('--live') };
+}
+
+/** Best-effort Telegram alert (user, 2026-11-12). Never fatal: a Telegram
+ * failure must not fail a scan or block a follow-up transaction. */
+async function notifyTelegram(env, text) {
+  if (!env?.TELEGRAM_BOT_TOKEN || !env?.TELEGRAM_CHAT_ID) return;
+  try {
+    const r = await sendMessage({ token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, text });
+    // eslint-disable-next-line no-console
+    console.log(`  [telegram] sent (message_id ${r.message_id}).`);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.log(`  [telegram] failed: ${err.message}`);
+  }
 }
 
 /** ETH proceeds of a sell tx from the wallet's balance delta + gas cost. */
@@ -510,6 +525,7 @@ async function main() {
     boughtTokens.add(c.token.toLowerCase());
     // eslint-disable-next-line no-console
     console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}] of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
+    await notifyTelegram(env, `Tzero sniper: BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH of $${c.symbol ?? '?'} (wallet #${buyIndex}, tx ${tx.hash})`);
     await sleep(200);
   }
 
@@ -700,6 +716,7 @@ async function main() {
           if (pos.soldBps >= 10000) pos.status = 'closed';
           // eslint-disable-next-line no-console
           console.log(`    ${action.type} sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
+          await notifyTelegram(env, `Tzero sniper: $${pos.symbol ?? pos.token} ${action.type} sold for ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — position CLOSED' : ''}, tx ${tx.hash})`);
         } else {
           // Router sell (graduated): fraction of the current balance.
           await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
@@ -718,6 +735,7 @@ async function main() {
           if (pos.soldBps >= 10000) pos.status = 'closed';
           // eslint-disable-next-line no-console
           console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
+          await notifyTelegram(env, `Tzero sniper: $${pos.symbol ?? pos.token} sold via router for ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — position CLOSED' : ''}, tx ${tx.hash})`);
         }
         await sleep(200);
       }
