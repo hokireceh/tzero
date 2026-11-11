@@ -53,6 +53,7 @@ import {
   exitActionsFor,
   firstSeenFromFeed,
   gbPatternBuy,
+  blockedTrader,
   isCrewToken,
   isOrSeriesSymbol,
   lastTradeMsExcludingBuy,
@@ -330,6 +331,17 @@ async function main() {
       flag.lastSellFracBps = sell.worstBps;
       if (!flag.tokens.includes(entry.token)) flag.tokens.push(entry.token);
       state.flaggedWallets[sell.trader] = flag;
+      continue;
+    }
+    // Blocked-trader check (user, 2026-11-12: the guard wallet must never
+    // snipe the same token as the fleet sniper). Any buy OR sell by a
+    // blocked wallet in this token's trade history rejects the candidate
+    // — the fleet never enters a token the guard wallet touched, even
+    // manually. missionTrades is always fetched by this point (buyers
+    // fallback or holder check above).
+    const blocked = blockedTrader(missionTrades, config.blockedTraders ?? []);
+    if (blocked) {
+      rejected.push(`${entry.symbol ?? key}: blocked wallet ${blocked.slice(0, 10)}… already traded this token — never snipe the same token`);
       continue;
     }
     // OR-crew watch (user, 2026-11-12: three wallets that own / often

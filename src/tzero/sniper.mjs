@@ -125,6 +125,11 @@ export function validateSniperConfig(config) {
       errors.push('watchCreators must be an array of valid wallet addresses (OR-crew watch list)');
     }
   }
+  if (config.blockedTraders !== undefined) {
+    if (!Array.isArray(config.blockedTraders) || config.blockedTraders.some((a) => !ethers.isAddress(String(a ?? '')))) {
+      errors.push('blockedTraders must be an array of valid wallet addresses (wallets whose tokens this sniper never touches)');
+    }
+  }
   if (config.gbPatternSingleBuyer !== undefined && typeof config.gbPatternSingleBuyer !== 'boolean') {
     errors.push('gbPatternSingleBuyer must be a boolean');
   }
@@ -411,6 +416,26 @@ export function isWatchedCreator(address, watchCreators = []) {
   const a = String(address ?? '').toLowerCase();
   if (!a) return false;
   return (watchCreators ?? []).some((w) => String(w ?? '').toLowerCase() === a);
+}
+
+/**
+ * Blocked-trader check (user, 2026-11-12: the guard wallet must never
+ * snipe the same token as the fleet sniper). Returns the blocked wallet
+ * address (lowercased) when ANY trade in the token's history — buy or
+ * sell — is from a wallet in `blockedTraders`, else null. Case-insensitive.
+ * On the fleet sniper, blockedTraders = [the user's guard wallet]; on the
+ * guard wallet's own server sniper, blockedTraders = the 20 fleet wallets
+ * (the mirror rule). Either side touching the token keeps the other out.
+ */
+export function blockedTrader(trades, blockedTraders = []) {
+  const list = (blockedTraders ?? []).map((w) => String(w ?? '').toLowerCase()).filter(Boolean);
+  if (list.length === 0) return null;
+  const set = new Set(list);
+  for (const t of trades ?? []) {
+    const trader = String(t?.trader ?? '').toLowerCase();
+    if (trader && set.has(trader)) return trader;
+  }
+  return null;
 }
 
 export function isCrewToken({ symbol, trades, feedItems, token, watchCreators }) {

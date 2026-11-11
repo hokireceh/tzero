@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -195,6 +195,21 @@ test('isWatchedCreator: case-insensitive, null-safe', () => {
   assert.equal(isWatchedCreator('0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A', CREW), false);
   assert.equal(isWatchedCreator(null, CREW), false);
   assert.equal(isWatchedCreator('0x1865686544079c328A41dDaC3DFA393429DC2d74', []), false);
+});
+
+// Blocked traders (user 2026-11-12: the guard wallet must never snipe the
+// same token as the fleet sniper — any of its trades blocks the token).
+test('blockedTrader: any buy or sell by a blocked wallet blocks the token', () => {
+  const GUARD = ['0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A'];
+  const buy = { trader: '0x004218a3cFf962910dAA98c4566A1C4212Ae4d4A', side: 'buy', nativeAmount: '0.03', tokenAmount: '1000000', timestamp: 1794420000 };
+  const sell = { trader: '0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A', side: 'sell', nativeAmount: '0.02', tokenAmount: '500000', timestamp: 1794420000 };
+  const other = { trader: '0x1111111111111111111111111111111111111111', side: 'buy', nativeAmount: '0.05', tokenAmount: '2000000', timestamp: 1794420000 };
+  assert.equal(blockedTrader([other, buy], GUARD), '0x004218a3cff962910daa98c4566a1c4212ae4d4a');
+  assert.equal(blockedTrader([sell], GUARD), '0x004218a3cff962910daa98c4566a1c4212ae4d4a');
+  assert.equal(blockedTrader([other], GUARD), null);
+  assert.equal(blockedTrader([buy], []), null);
+  assert.equal(blockedTrader([], GUARD), null);
+  assert.equal(blockedTrader(null, GUARD), null);
 });
 
 test('isCrewToken: OR symbol, watched trader, watched feed actor all count', () => {
