@@ -119,7 +119,11 @@ export async function runMonitor({ thresholdPercent = DEFAULT_THRESHOLD, statePa
   if (events.length > 0 && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
     for (const event of events) {
       try {
-        await sendMessage({ text: `Tzero monitor: ${formatEvent(event)}` });
+        await sendMessage({
+          token: env.TELEGRAM_BOT_TOKEN,
+          chatId: env.TELEGRAM_CHAT_ID,
+          text: `Tzero monitor: ${formatEvent(event)}`,
+        });
       } catch {
         // Alert delivery must never fail the monitor run.
       }
