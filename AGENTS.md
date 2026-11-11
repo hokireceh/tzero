@@ -35,6 +35,11 @@ the later mainnet. Never hardcode Zero-chain parameters.
 - **Pembagian tugas (user, 2026-11-11):** faucet diisi manual oleh user — Plenger tidak pernah menyentuh faucet. Tugas Plenger mulai dari bridge + kerja Tzero (watch-funding, autofuel/GB runner, monitor, sweep).
 - Tests: `npm test` runs offline unit tests only (`node --test`). Live
   read-only checks live in `scripts/smoke.mjs` and `scripts/verify-chain.mjs`.
+- **Repo (user, 2026-11-12):** `github.com/hokireceh/tzero` (private).
+  Push via fine-grained PAT in `.env` (`GITHUB_TOKEN`, repo-scoped);
+  credential stored in `~/.git-credentials` (mode 600). **Never commit
+  `.env` or `state/`** — both are in `.gitignore`; verify with
+  `git ls-files` before every push.
 - **Wallet otomatisasi:** dibuat oleh `scripts/create-wallet.mjs` ke `.env`
   (mode 600). Jangan pernah mencetak, me-log, atau meng-commit private
   key — hanya alamatnya yang boleh muncul. Wallet ini testnet saja.
