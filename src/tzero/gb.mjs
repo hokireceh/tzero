@@ -94,13 +94,37 @@ export function canBack({ walletIndex, mission, dailyUsage, buyWei, config }) {
 }
 
 /**
+ * Wallets committed to an ACTIVE mission (user, 2026-11-12: run 3 GB
+ * missions in parallel — 6 wallets each, 6x3=18, the other 2 rotate in —
+ * so no wallet sits idle). A wallet is busy when it is the creator or a
+ * backer of a mission with status 'created' or 'backing'. Missions that
+ * graduated ('filled'/'selling'/'done') free their wallets: their
+ * positions are being sold or sold, and the balance is still there for
+ * the next mission. A stuck or timed-out backing mission still counts
+ * its wallets as busy — its backers are committed to it, and the
+ * concurrency limit (not the busy set) is what lets new missions start
+ * around it.
+ */
+export function busyWalletIndices(missions) {
+  const busy = new Set();
+  for (const m of missions ?? []) {
+    if (m?.status !== 'created' && m?.status !== 'backing') continue;
+    if (Number.isInteger(m.creatorIndex)) busy.add(m.creatorIndex);
+    for (const b of m.backers ?? []) if (Number.isInteger(b?.walletIndex)) busy.add(b.walletIndex);
+  }
+  return busy;
+}
+
+/**
  * Pick the next backer: round-robin across funded wallets (user, 2026-11-11:
  * all 20 wallets share the work — the old lowest-index-first pick meant
  * #1–#6 did everything while #7–#20 sat idle). Starts after `afterIndex`
  * (the last backer used) and wraps around; without an anchor, starts from
- * the lowest index. Returns null when nobody can back.
+ * the lowest index. `busyIndices` (wallets committed to another active
+ * mission) are skipped, so parallel missions never double-book a wallet.
+ * Returns null when nobody can back.
  */
-export function selectBacker({ mission, dailyUsage, buyWei, config, fundedIndices, afterIndex = null }) {
+export function selectBacker({ mission, dailyUsage, buyWei, config, fundedIndices, afterIndex = null, busyIndices = new Set() }) {
   const sorted = [...fundedIndices].sort((a, b) => a - b);
   if (sorted.length === 0) return null;
   let start = 0;
@@ -110,6 +134,7 @@ export function selectBacker({ mission, dailyUsage, buyWei, config, fundedIndice
   }
   for (let k = 0; k < sorted.length; k++) {
     const idx = sorted[(start + k) % sorted.length];
+    if (busyIndices.has(idx)) continue;
     if (canBack({ walletIndex: idx, mission, dailyUsage, buyWei, config }).ok) return idx;
   }
   return null;
@@ -206,9 +231,10 @@ export function outsideMomentum({ trades, fleetAddresses, windowStartMs, nowMs, 
   return { ok: true, reason: 'strong outside momentum', ...result };
 }
 
-/** Next creator: round-robin over funded wallet indices after the last one. */
-export function nextCreatorIndex({ lastCreatorIndex, fundedIndices }) {
-  const sorted = [...fundedIndices].sort((a, b) => a - b);
+/** Next creator: round-robin over funded wallet indices after the last one.
+ * `busyIndices` (wallets committed to another active mission) are skipped. */
+export function nextCreatorIndex({ lastCreatorIndex, fundedIndices, busyIndices = new Set() }) {
+  const sorted = [...fundedIndices].sort((a, b) => a - b).filter((i) => !busyIndices.has(i));
   if (sorted.length === 0) return null;
   if (lastCreatorIndex === null || lastCreatorIndex === undefined) return sorted[0];
   const after = sorted.filter((i) => i > lastCreatorIndex);
@@ -286,24 +312,32 @@ export function backingWaitTimedOut(mission, nowMs, config) {
 
 /**
  * Should the auto-loop start the next queued mission now? Pure decision
- * for the 48-hour maximize run (user approved 2026-11-11): one mission
- * at a time in backing — a new one starts only when no mission is
- * actively backing (or the backing one is stuck), the queue is non-empty,
- * at least 6 wallets are funded, today's crew capacity covers 5 more
- * backers, and the auto window (autoUntilMs) has not ended.
+ * for the 48-hour maximize run (user approved 2026-11-11): up to
+ * `maxConcurrentBacking` missions (config, default 1) may back at once —
+ * user 2026-11-12: 3 in parallel, 6 wallets each (6x3=18, the other 2
+ * rotate in), so no wallet sits idle. A new one starts when fewer than
+ * that many missions are actively backing (a stuck or timed-out backing
+ * mission does not count toward the limit), the queue is non-empty, at
+ * least 6 FREE funded wallets remain (fundedCount here counts only
+ * wallets not committed to another active mission), today's crew
+ * capacity covers 5 more backers, and the auto window (autoUntilMs)
+ * has not ended.
  * Returns { ok: true } or { ok: false, reason }.
  */
 export function shouldAutoStart({ missions, dailyUsage, fundedCount, queueLength, nowMs, autoUntilMs, config }) {
   if (!autoUntilMs) return { ok: false, reason: 'auto window not configured (autoUntilMs missing)' };
   if (nowMs >= autoUntilMs) return { ok: false, reason: 'auto window ended' };
   if (!queueLength || queueLength <= 0) return { ok: false, reason: 'token queue empty' };
-  if ((fundedCount ?? 0) < 6) return { ok: false, reason: `only ${fundedCount ?? 0} funded wallets, need 6` };
+  if ((fundedCount ?? 0) < 6) return { ok: false, reason: `only ${fundedCount ?? 0} free funded wallets, need 6` };
+  const maxConcurrent = config?.maxConcurrentBacking ?? 1;
   const backing = (missions ?? []).filter(
     (m) => (m.status === 'created' || m.status === 'backing')
       && !backingStuck(m, nowMs, config)
       && !backingWaitTimedOut(m, nowMs, config),
   );
-  if (backing.length > 0) return { ok: false, reason: `mission ${backing[0].symbol ?? backing[0].id} still backing` };
+  if (backing.length >= maxConcurrent) {
+    return { ok: false, reason: `${backing.length} mission(s) already backing (max ${maxConcurrent}): ${backing.map((m) => m.symbol ?? m.id).join(', ')}` };
+  }
   const usedCrew = Object.values(dailyUsage?.crew ?? {}).reduce((a, b) => a + (b ?? 0), 0);
   const capacity = (fundedCount ?? 0) * (config.maxCrewPerDay ?? 5);
   const need = config.backerCount ?? GB_BACKER_COUNT;

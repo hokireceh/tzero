@@ -20,6 +20,7 @@ import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/fundi
 import {
   backingStuck,
   backingWaitTimedOut,
+  busyWalletIndices,
   canBack,
   computeSchedule,
   dailyUsageFor,
@@ -550,6 +551,50 @@ test('gb: creator rotates round-robin over funded wallets', () => {
   assert.equal(nextCreatorIndex({ lastCreatorIndex: 3, fundedIndices: [1, 2, 3] }), 1);
   assert.equal(nextCreatorIndex({ lastCreatorIndex: 2, fundedIndices: [1, 2, 3] }), 3);
   assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [] }), null);
+});
+
+// Parallel missions (user 2026-11-12: 3 at once, 6 wallets each — 6x3=18,
+// the other 2 rotate in). Busy = creator/backer of a created/backing
+// mission; graduated missions free their wallets.
+test('gb: busyWalletIndices covers active missions only', () => {
+  const a = gbMission({ creatorIndex: 1, backers: [{ walletIndex: 2, atMs: GB_NOW }] });
+  const b = gbMission({ creatorIndex: 3, backers: [{ walletIndex: 4, atMs: GB_NOW }], status: 'filled', filledAtMs: GB_NOW });
+  const c = gbMission({ creatorIndex: 5, backers: [], status: 'done' });
+  assert.deepEqual([...busyWalletIndices([a, b, c])].sort((x, y) => x - y), [1, 2]);
+  assert.deepEqual([...busyWalletIndices([])], []);
+});
+
+test('gb: parallel missions never double-book a wallet', () => {
+  const usage = { dateUtc: '2026-11-11', crew: {}, fuelWei: {} };
+  const buy = ethers.parseEther('0.01');
+  const funded = [1, 2, 3, 4, 5, 6, 7, 8];
+  const m = gbMission({ creatorIndex: 99 });
+  // Wallets 1-4 busy in another active mission: rotation skips them.
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, busyIndices: new Set([1, 2, 3, 4]) }), 5);
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, afterIndex: 5, busyIndices: new Set([6, 7, 8]) }), 1);
+  assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: [2], busyIndices: new Set([2]) }), null);
+  // Creator picks skip busy wallets too.
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: 1, fundedIndices: [1, 2, 3], busyIndices: new Set([2]) }), 3);
+  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [1, 2], busyIndices: new Set([1, 2]) }), null);
+});
+
+test('gb: shouldAutoStart allows up to maxConcurrentBacking parallel missions', () => {
+  const cfg3 = { ...GB_CONFIG, maxConcurrentBacking: 3 };
+  const base = {
+    missions: [], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 14, queueLength: 3, nowMs: GB_NOW, autoUntilMs: GB_NOW + 48 * 3600000, config: cfg3,
+  };
+  assert.equal(shouldAutoStart(base).ok, true);
+  // 1 and 2 backing missions still allow another start under max 3.
+  assert.equal(shouldAutoStart({ ...base, missions: [gbMission()] }).ok, true);
+  assert.equal(shouldAutoStart({ ...base, missions: [gbMission(), gbMission({ id: 'gb-test-2', symbol: 'TST2' })] }).ok, true);
+  // 3 backing missions block the 4th.
+  const three = [gbMission(), gbMission({ id: 'gb-2', symbol: 'T2' }), gbMission({ id: 'gb-3', symbol: 'T3' })];
+  assert.equal(shouldAutoStart({ ...base, missions: three }).ok, false);
+  // Without maxConcurrentBacking in config the old default (1) applies.
+  assert.equal(shouldAutoStart({ ...base, missions: [gbMission()], config: GB_CONFIG }).ok, false);
+  // Fewer than 6 FREE funded wallets blocks even with room to run.
+  assert.equal(shouldAutoStart({ ...base, fundedCount: 5 }).ok, false);
 });
 
 test('gb: points estimate follows the docs (500 creator + 150/backer + 1000/ETH fuel)', () => {

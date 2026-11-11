@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
 import {
+  busyWalletIndices,
   canBack,
   computeSchedule,
   dailyUsageFor,
@@ -153,9 +154,12 @@ async function main() {
   if (args.command === 'start') {
     if (!args.name || !args.symbol) throw new Error('start needs --name and --symbol (token name/symbol are the user’s call).');
     if (!args.uri) throw new Error('start needs --uri https://... (token metadata URI — upload the image first, then pass its URL).');
+    // Creator: round-robin, skipping wallets committed to another active
+    // mission (parallel missions never share a wallet).
+    const busy = busyWalletIndices(state.missions ?? []);
     const creatorIndex = args.creator
       ? Number(args.creator)
-      : nextCreatorIndex({ lastCreatorIndex: state.lastCreatorIndex, fundedIndices });
+      : nextCreatorIndex({ lastCreatorIndex: state.lastCreatorIndex, fundedIndices, busyIndices: busy });
     if (!creatorIndex || !slotByIndex.has(creatorIndex)) {
       throw new Error(`No funded creator wallet available (funded now: ${fundedIndices.join(', ') || 'none'}). Fund wallets first.`);
     }
@@ -217,6 +221,11 @@ async function main() {
     console.log('No active GB missions. Start one with: node scripts/gb-runner.mjs start --name NAME --symbol SYM --uri https://... [--live]');
     return;
   }
+  // Wallets committed to an active mission (creator/backer) — parallel
+  // missions never double-book a wallet. Seeded from state, then grown
+  // during this tick as backer buys land, so two missions due in the
+  // same tick still pick different wallets.
+  const busy = busyWalletIndices(state.missions ?? []);
   // Per-mission tick, defined as a closure over main()'s locals so a
   // failure in one mission cannot block the others (the loop catches it).
   const tickMission = async (mission) => {
@@ -233,7 +242,7 @@ async function main() {
     console.log(`[${mission.id}] ${mission.symbol} progress ${progressBps} bps, graduated=${curve.graduated}, due: ${actions.map((a) => a.type).join(', ') || 'none'}. Est. points: ${JSON.stringify(estimatePoints(mission, config.backerEth ?? '0.01'))}.`);
     for (const action of actions) {
       if (action.type === 'backer') {
-        const idx = selectBacker({ mission, dailyUsage: state.dailyUsage, buyWei, config, fundedIndices, afterIndex: state.lastBackerIndex ?? null });
+        const idx = selectBacker({ mission, dailyUsage: state.dailyUsage, buyWei, config, fundedIndices, afterIndex: state.lastBackerIndex ?? null, busyIndices: busy });
         if (idx === null) {
           // eslint-disable-next-line no-console
           console.log(`  backer slot ${action.slot}: no wallet can back (caps/funds) — retry next tick.`);
@@ -255,6 +264,7 @@ async function main() {
         state.dailyUsage.crew[idx] = (state.dailyUsage.crew[idx] ?? 0) + 1;
         state.dailyUsage.fuelWei[idx] = (BigInt(state.dailyUsage.fuelWei[idx] ?? '0') + buyWei).toString();
         state.lastBackerIndex = idx;
+        busy.add(idx);
         // eslint-disable-next-line no-console
         console.log(`  backer slot ${action.slot}: wallet #${idx} bought ${ethers.formatEther(buyWei)} ETH (tx ${tx.hash}).`);
         await sleep(200);
