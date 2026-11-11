@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { blockedTrader, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -210,6 +210,34 @@ test('blockedTrader: any buy or sell by a blocked wallet blocks the token', () =
   assert.equal(blockedTrader([buy], []), null);
   assert.equal(blockedTrader([], GUARD), null);
   assert.equal(blockedTrader(null, GUARD), null);
+});
+
+// Feed-watcher trigger (user 2026-11-12: hunt harder for the next OR —
+// OR2052871 graduated before the 1-min scan caught it).
+test('isHotFreshToken: fresh OR / watched creator / single GB-sized buyer trigger', () => {
+  const tok = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const base = { token: tok, feedItems: [], watchCreators: CREW, nowMs: NOW, createdAtMs: NOW - 30000 };
+  const fresh = { token: tok, symbol: 'OR2052871', kind: 'buy', actor: '0x9999999999999999999999999999999999999999', nativeAmount: '0.011', timestamp: NOW / 1000 - 30 };
+  // Fresh OR-series token (created 30s ago) triggers.
+  assert.equal(isHotFreshToken({ ...base, symbol: 'OR2052871', feedItems: [fresh] }), true);
+  // Same token but created 5 min ago does not (old token, recent trade).
+  assert.equal(isHotFreshToken({ ...base, symbol: 'OR2052871', feedItems: [fresh], createdAtMs: NOW - 300000 }), false);
+  // No creation time known: fail-closed, no trigger.
+  assert.equal(isHotFreshToken({ ...base, symbol: 'OR2052871', feedItems: [fresh], createdAtMs: null }), false);
+  // Fresh plain token with a watched-creator actor triggers.
+  const crewBuy = { token: tok, symbol: 'PLAIN', kind: 'buy', actor: CREW[1], nativeAmount: '0.02', timestamp: NOW / 1000 - 10 };
+  assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: [crewBuy] }), true);
+  // Fresh single GB-sized buyer (0.03 ETH) triggers; dust (0.001) does not.
+  const solo = { token: tok, symbol: 'PLAIN', kind: 'buy', actor: '0x8888888888888888888888888888888888888888', nativeAmount: '0.03', timestamp: NOW / 1000 - 10 };
+  assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: [solo] }), true);
+  assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: [{ ...solo, nativeAmount: '0.001' }] }), false);
+  // Two distinct buyers, plain symbol: not hot (the normal scan handles it).
+  const two = [solo, { ...solo, actor: '0x7777777777777777777777777777777777777777', nativeAmount: '0.02' }];
+  assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: two }), false);
+  // No trades and plain symbol: not hot. (A fresh OR symbol alone DOES
+  // trigger — the scan re-checks buyers/progress before buying.)
+  assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: [] }), false);
+  assert.equal(isHotFreshToken({ ...base, symbol: 'OR1', feedItems: [] }), true);
 });
 
 test('isCrewToken: OR symbol, watched trader, watched feed actor all count', () => {

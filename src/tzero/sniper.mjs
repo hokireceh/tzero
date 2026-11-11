@@ -451,6 +451,53 @@ export function isCrewToken({ symbol, trades, feedItems, token, watchCreators })
   return false;
 }
 
+/**
+ * Shape check for the feed watcher: does this token look like a crew/GB
+ * token — OR-series symbol, a watched creator among its feed actors, or
+ * exactly one distinct buyer in the feed with a GB-sized buy (0.01–0.05
+ * ETH — the GB slot-0 shape)? No age check here; use isHotFreshToken
+ * for the full fresh+shape test.
+ */
+export function isHotShape({ symbol, token, feedItems, watchCreators = [] }) {
+  const tok = String(token ?? '').toLowerCase();
+  if (!tok) return false;
+  if (isOrSeriesSymbol(symbol)) return true;
+  for (const i of feedItems ?? []) {
+    if (String(i?.token ?? '').toLowerCase() !== tok) continue;
+    if (isWatchedCreator(i?.actor, watchCreators)) return true;
+  }
+  const buyers = new Map();
+  for (const i of feedItems ?? []) {
+    if (String(i?.token ?? '').toLowerCase() !== tok) continue;
+    if (i?.kind === 'buy' && i?.actor) {
+      const b = buyers.get(String(i.actor).toLowerCase()) ?? 0;
+      buyers.set(String(i.actor).toLowerCase(), b + Number(i.nativeAmount ?? 0));
+    }
+  }
+  if (buyers.size === 1) {
+    const [[, eth]] = [...buyers.entries()];
+    if (eth >= 0.01 && eth <= 0.05) return true;
+  }
+  return false;
+}
+
+/**
+ * Hot-fresh trigger for the feed watcher (user, 2026-11-12: "kenapa gak
+ * cari lagi, sapa tahu dapat lumbung lagi" — OR2052871 was created 01:08
+ * WIB and graduated before the 1-min scan cycle caught it in the buy
+ * window). A token is hot when it is genuinely FRESH — its creation time
+ * (`createdAtMs`, from getMission) is within `freshWindowMs` (default
+ * 180s) — AND it passes the shape check. The creation-time anchor
+ * matters: the feed only holds ~40 items, so the earliest VISIBLE trade
+ * of an old token can look minutes old when the token is hours old
+ * (YEON false-fired on the first dry-run). Cheap pre-filter — the full
+ * scan re-evaluates every filter before buying anything.
+ */
+export function isHotFreshToken({ symbol, token, feedItems, watchCreators = [], nowMs, freshWindowMs = 180000, createdAtMs = null }) {
+  if (createdAtMs === null || !Number.isFinite(createdAtMs) || nowMs - createdAtMs > freshWindowMs) return false;
+  return isHotShape({ symbol, token, feedItems, watchCreators });
+}
+
 export function isCandidate({ token, firstSeenMs, progressBps, distinctBuyerCount, nowMs, config, exclusions, boughtTokens, buysTodayCount }) {
   const key = String(token).toLowerCase();
   if (exclusions?.has(key)) return { ok: false, reason: 'excluded (own token or $T0)' };
