@@ -27,6 +27,7 @@ import { loadEnv } from '../src/tzero/env.mjs';
 import { getFeed, getMission, getMissionTrades } from '../src/tzero/api.mjs';
 import { getPointsFor } from '../src/tzero/points.mjs';
 import {
+  countOutsideBuys,
   erc20,
   getCurve,
   getProgressBps,
@@ -67,6 +68,7 @@ import {
   ownTokenExclusions,
   positionPnl,
   pruneSeen,
+  qualifyingBuyersFromTrades,
   sniperStateFor,
   summarizePnl,
   todayUtc,
@@ -491,6 +493,13 @@ async function main() {
       // on OUTSIDE progress after our buy — our own buy pushing
       // progress to 75% is not a profit, it is an auto fee loss).
       progressBpsAtBuy: progressBpsAtBuy({ preBuyProgressBps: c.progressBps, buyTokensWei: tokenBalAfter - tokenBalBefore }),
+      // 2-buy confirmation (user, 2026-11-13): block number of our buy
+      // + cached distinct outside buyers since then (from on-chain
+      // Transfer logs; see the exit loop). outsideBuyersCheckedBlock
+      // is the last block already scanned for outside buys.
+      buyBlock: receipt.blockNumber,
+      outsideBuyers: [],
+      outsideBuyersCheckedBlock: receipt.blockNumber,
       graduatedAtMs: null,
       soldBps: 0,
       status: 'open',
@@ -547,16 +556,69 @@ async function main() {
       // stay undefined) — other exits still run.
       let lastTradeMs;
       let worstSellFracBps;
+      let posTrades;
+      let outsideBuys;
       if (!graduated) {
         try {
           const res = await withRetry(() => getMissionTrades(pos.token, { limit: 100 }));
-          const posTrades = res?.trades ?? res ?? [];
+          posTrades = res?.trades ?? res ?? [];
           lastTradeMs = lastTradeMsExcludingBuy({ trades: posTrades, buyTx: pos.buyTx });
           const sell = maxSellFracBps({ trades: posTrades });
           worstSellFracBps = sell?.worstBps;
         } catch (err) {
           // eslint-disable-next-line no-console
           console.log(`  $${pos.symbol ?? pos.token}: trade lookup failed (${err.message}) — no-trade/anomaly exits skipped this scan.`);
+        }
+        // 2-BUY CONFIRMATION (user, 2026-11-13): count distinct outside
+        // buyers since our buy — from on-chain Transfer logs first
+        // (source of truth; the indexer 503s often), cached per
+        // position so each scan only fetches new blocks. Falls back to
+        // the trade list (>= progressExitMinBuyEth buys) when logs fail;
+        // undefined when both fail — the 2-buy trigger is skipped,
+        // fail-closed (the 85% cap and other exits still run).
+        try {
+          const exclude = new Set([
+            ...slots.map((s) => s.address.toLowerCase()),
+            ...(config.blockedTraders ?? []).map((a) => String(a).toLowerCase()),
+            String(curve.creator ?? '').toLowerCase(),
+          ]);
+          const seen = new Set((pos.outsideBuyers ?? []).map((a) => String(a).toLowerCase()));
+          let counted = false;
+          if (pos.buyBlock !== undefined && pos.buyBlock !== null) {
+            try {
+              const latest = await withRetry(() => provider.getBlockNumber());
+              const minBuyTokensWei = ethers.parseUnits(String(config.progressExitMinBuyTokens ?? '100000000'), 18);
+              const { buyers, checkedBlock } = await withRetry(() => countOutsideBuys(provider, pos.token, pos.outsideBuyersCheckedBlock ?? pos.buyBlock, {
+                launchpad: CONTRACTS.launchpad,
+                minTokensWei: minBuyTokensWei,
+                exclude,
+                toBlock: latest,
+              }));
+              for (const b of buyers) seen.add(b);
+              pos.outsideBuyers = [...seen];
+              pos.outsideBuyersCheckedBlock = checkedBlock;
+              counted = true;
+            } catch (err) {
+              // eslint-disable-next-line no-console
+              console.log(`  $${pos.symbol ?? pos.token}: outside-buy log lookup failed (${err.message}) — trying trade list.`);
+            }
+          }
+          if (!counted && posTrades !== undefined) {
+            const fromTrades = qualifyingBuyersFromTrades({
+              trades: posTrades,
+              buyTx: pos.buyTx,
+              boughtAtMs: pos.boughtAtMs,
+              minNativeWei: ethers.parseEther(String(config.progressExitMinBuyEth ?? '0.03')),
+              exclude,
+            });
+            for (const b of fromTrades) seen.add(b);
+            pos.outsideBuyers = [...seen];
+            counted = true;
+          }
+          if (counted) outsideBuys = seen.size;
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.log(`  $${pos.symbol ?? pos.token}: outside-buy count failed (${err.message}) — 2-buy trigger skipped this scan.`);
         }
       }
       // Progress-exit baseline (user, 2026-11-12: the exit fires only
@@ -578,6 +640,9 @@ async function main() {
           progressBps: Number(progressBps),
           progressExitBps: config.progressExitBps ?? 7500,
           progressExitMinOutsideBps: config.progressExitMinOutsideBps ?? 500,
+          progressExitMinBuys: config.progressExitMinBuys ?? 2,
+          progressExitCapBps: config.progressExitCapBps ?? 8500,
+          outsideBuys,
           takeProfitBps: config.takeProfitBps ?? 5000,
           takeProfitFractionBps: config.takeProfitFractionBps ?? 5000,
           stopLossBps: config.stopLossBps ?? 3000,

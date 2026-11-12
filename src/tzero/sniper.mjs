@@ -145,6 +145,34 @@ export function validateSniperConfig(config) {
   if (config.progressExitMinOutsideBps !== undefined && (typeof config.progressExitMinOutsideBps !== 'number' || !Number.isInteger(config.progressExitMinOutsideBps) || config.progressExitMinOutsideBps < 0 || config.progressExitMinOutsideBps > 10000)) {
     errors.push('progressExitMinOutsideBps must be an integer between 0 and 10000 (bps of outside progress after our buy before the progress exit fires; default 500)');
   }
+  // 2-BUY CONFIRMATION + CAP (user, 2026-11-13: sell 100% only after 2
+  // distinct outside buys >= min size since our buy, counted from
+  // on-chain Transfer logs; progress >= cap sells immediately so a
+  // jackpot buy (already ~67% of the curve) is never pushed into
+  // graduation by waiting for a 2nd buy).
+  if (config.progressExitMinBuys !== undefined && (typeof config.progressExitMinBuys !== 'number' || !Number.isInteger(config.progressExitMinBuys) || config.progressExitMinBuys < 1 || config.progressExitMinBuys > 10)) {
+    errors.push('progressExitMinBuys must be an integer between 1 and 10 (distinct outside buys before the progress exit fires; default 2)');
+  }
+  if (config.progressExitCapBps !== undefined && (typeof config.progressExitCapBps !== 'number' || !Number.isInteger(config.progressExitCapBps) || config.progressExitCapBps < 1 || config.progressExitCapBps > 10000)) {
+    errors.push('progressExitCapBps must be an integer between 1 and 10000 (bps; default 8500 = 85%)');
+  }
+  if (config.progressExitCapBps !== undefined && config.progressExitBps !== undefined && Number.isInteger(config.progressExitCapBps) && Number.isInteger(config.progressExitBps) && config.progressExitCapBps <= config.progressExitBps) {
+    errors.push('progressExitCapBps must be > progressExitBps (the cap is the safety ceiling above the normal exit)');
+  }
+  if (config.progressExitMinBuyTokens !== undefined) {
+    try {
+      if (ethers.parseUnits(String(config.progressExitMinBuyTokens), 18) <= 0n) errors.push('progressExitMinBuyTokens must be > 0');
+    } catch {
+      errors.push('progressExitMinBuyTokens must be a valid token amount string (e.g. "100000000")');
+    }
+  }
+  if (config.progressExitMinBuyEth !== undefined) {
+    try {
+      if (ethers.parseEther(String(config.progressExitMinBuyEth)) <= 0n) errors.push('progressExitMinBuyEth must be > 0');
+    } catch {
+      errors.push('progressExitMinBuyEth must be a valid ETH amount string (e.g. "0.03")');
+    }
+  }
   if (typeof config.maxProgressBps !== 'number' || !Number.isInteger(config.maxProgressBps) || config.maxProgressBps <= 0 || config.maxProgressBps > 10000) {
     errors.push('maxProgressBps must be an integer between 1 and 10000');
   }
@@ -399,6 +427,50 @@ export function lastTradeMsExcludingBuy({ trades, buyTx }) {
     if (Number.isFinite(tsMs) && tsMs > maxMs) maxMs = tsMs;
   }
   return maxMs;
+}
+
+/**
+ * Distinct qualifying outside buyers from a mission's trade list —
+ * fallback when the on-chain Transfer-log lookup fails (the Tzero
+ * indexer 503s often, so this is the backup, not the primary). A buy
+ * qualifies when side is 'buy', it is not our own buy (txHash), its
+ * timestamp is AFTER our buy (our own buy trade's timestamp when the
+ * list has it, else boughtAtMs minus a 30s grace for block-time skew),
+ * its nativeAmount is >= minNativeWei, and the trader is not in
+ * `exclude` (lowercased set: our fleet wallets, guard wallet, token
+ * creator). Returns a Set of lowercased buyer addresses.
+ */
+export function qualifyingBuyersFromTrades({ trades, buyTx, boughtAtMs, minNativeWei, exclude = new Set() }) {
+  const out = new Set();
+  const buy = String(buyTx ?? '').toLowerCase();
+  const min = BigInt(minNativeWei ?? 0n);
+  let buyTsMs = null;
+  for (const t of trades ?? []) {
+    if (buy && String(t?.txHash ?? '').toLowerCase() === buy) {
+      const ts = Number(t?.timestamp ?? 0) * 1000;
+      if (Number.isFinite(ts) && ts > 0) buyTsMs = ts;
+      break;
+    }
+  }
+  const refMs = buyTsMs ?? (Number(boughtAtMs ?? 0) - 30000);
+  for (const t of trades ?? []) {
+    if (t?.side !== 'buy') continue;
+    if (buy && String(t?.txHash ?? '').toLowerCase() === buy) continue;
+    const tsMs = Number(t?.timestamp ?? 0) * 1000;
+    if (!Number.isFinite(tsMs) || tsMs <= refMs) continue;
+    const trader = String(t?.trader ?? '').toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(trader)) continue;
+    if (exclude.has(trader)) continue;
+    let amount = 0n;
+    try {
+      amount = ethers.parseEther(String(t?.nativeAmount ?? '0'));
+    } catch {
+      continue;
+    }
+    if (amount < min) continue;
+    out.add(trader);
+  }
+  return out;
 }
 
 /**
@@ -685,6 +757,20 @@ export function selectCandidates({ seen, progressByToken, buyersByToken, nowMs, 
  * auto-selling at a fee loss. A position with no baseline (bought
  * before this rule) never fires the progress exit; the runner backfills
  * its baseline on first evaluation.
+ * 2-BUY CONFIRMATION + SAFETY CAP (user, 2026-11-13 — OR667077: we
+ * bought first, the OR crew kept buying after our 82% exit): the exit
+ * fires only after opts.outsideBuys (distinct qualifying outside buyers
+ * since our buy, counted by the runner from on-chain Transfer logs)
+ * reaches opts.progressExitMinBuys (default 2) — so we sell AFTER the
+ * crew/other wallets confirm with real buys, in ONE 100% sell (a
+ * single sell, not two halves: the 1% curve fee is proportional, so
+ * splitting would only add one extra gas). opts.outsideBuys undefined
+ * = not counted this scan (lookup failed) — the 2-buy trigger is
+ * skipped, fail-closed. The CAP: progress >= opts.progressExitCapBps
+ * (default 8500 = 85%) sells immediately regardless of the buy count —
+ * a jackpot buy already ate ~67% of the curve, so waiting for a 2nd
+ * buy there would graduate the token and force an AMM sell into thin
+ * liquidity. Both branches still need the outside-progress gate.
  * Profit-first (user, 2026-11-11 21:45 WIB): take-profit sells
  * takeProfitFractionBps of the remainder once value is +takeProfitBps
  * above buy cost (gated on soldBps === 0, so it never re-fires on the
@@ -753,15 +839,25 @@ export function exitActionsFor(position, nowMs, graduated, opts = {}) {
       return [{ type: 'anomaly-sell-curve', fractionBps: 10000, reason: `anomaly: a significant holder already sold ${worstSellFracBps / 100}% of their buys (max ${maxSellFracBps / 100}%) — selling 100% back on the curve immediately` }];
     }
     // exit at 75-80%): sell 100% of the remainder on the curve once
-    // progress reaches progressExitBps AND outside buying since our
-    // buy added at least progressExitMinOutsideBps. Fires regardless
-    // of soldBps (it sells whatever is left after an earlier
-    // take-profit). If the gate fails, fall through to the TP/SL
-    // checks — a stalled position is handled by the no-trade exit.
+    // progress reaches progressExitBps AND at least progressExitMinBuys
+    // distinct outside buyers bought >= min size since our buy (2-BUY
+    // CONFIRMATION, user 2026-11-13) — or immediately once progress
+    // reaches the safety cap progressExitCapBps, whichever comes first.
+    // Both need the outside-progress gate. Fires regardless of soldBps
+    // (it sells whatever is left after an earlier take-profit). If
+    // neither fires, fall through to the TP/SL checks — a stalled
+    // position is handled by the no-trade exit.
     const progressExitMinOutsideBps = opts.progressExitMinOutsideBps ?? 500;
     const atBuyBps = position.progressBpsAtBuy ?? null;
-    if (progressBps !== null && progressBps >= progressExitBps && atBuyBps !== null && progressBps - atBuyBps >= progressExitMinOutsideBps) {
-      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= exit ${progressExitBps} bps (+${progressBps - atBuyBps} bps outside buying since our buy) — selling 100% back on the curve` }];
+    const minBuys = opts.progressExitMinBuys ?? 2;
+    const outsideBuys = opts.outsideBuys; // number | undefined (undefined = not counted this scan)
+    const capBps = opts.progressExitCapBps ?? 8500;
+    const outsideOk = progressBps !== null && atBuyBps !== null && progressBps - atBuyBps >= progressExitMinOutsideBps;
+    if (outsideOk && progressBps >= capBps) {
+      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= safety cap ${capBps} bps (+${progressBps - atBuyBps} bps outside buying since our buy) — selling 100% back on the curve before graduation risk grows` }];
+    }
+    if (outsideOk && progressBps >= progressExitBps && outsideBuys !== undefined && outsideBuys >= minBuys) {
+      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= exit ${progressExitBps} bps (+${progressBps - atBuyBps} bps outside buying, ${outsideBuys} distinct outside buys >= min size since our buy) — selling 100% back on the curve` }];
     }
     if (currentValueWei !== null) {
       if (stopLossHit) {

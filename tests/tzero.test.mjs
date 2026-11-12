@@ -16,6 +16,7 @@ import {
   slotKeys,
 } from '../src/tzero/wallets.mjs';
 import { buildSweepRequest, sweepReserveWei } from '../src/tzero/sweep.mjs';
+import { TRANSFER_EVENT_TOPIC, qualifyingBuyersFromTransferLogs } from '../src/tzero/chain.mjs';
 import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/funding.mjs';
 import {
   backingStuck,
@@ -1135,4 +1136,35 @@ test('mm: watchlist comes from GB state, deduped', () => {
   });
   assert.equal(list.length, 1);
   assert.equal(list[0].symbol, 'CHICAT');
+});
+
+test('chain: qualifyingBuyersFromTransferLogs counts distinct outside buys from launchpad Transfers (OR667077 shape)', () => {
+  const LAUNCHPAD = '0xbce48917C41BB45Ad15f859E4Bf0e4EEa74bAd5c';
+  const topic = (addr) => `0x000000000000000000000000${addr.slice(2).toLowerCase()}`;
+  const log = (from, to, tokens, blockNumber = 100) => ({
+    topics: [TRANSFER_EVENT_TOPIC, topic(from), topic(to)],
+    data: ethers.toBeHex(ethers.parseUnits(String(tokens), 18)),
+    blockNumber,
+  });
+  const crew1 = '0x40EAE6f08379ffc6F7a0CB2985ecb42Dc4d2999b';
+  const crew2 = '0x0C7d52B2b30325468c20ed378125E137C03B177A';
+  const fleet1 = '0xbF359a64dF4E37f0D5817a2C700e592016425501';
+  const creator = '0x6b32E432c8fa93aCC7157643caB5a2B71169c442';
+  const exclude = new Set([fleet1.toLowerCase(), creator.toLowerCase()]);
+  const min = ethers.parseUnits('100000000', 18);
+  const logs = [
+    log(LAUNCHPAD, crew1, 309168138), // OR667077 crew buy #1 — counts
+    log(LAUNCHPAD, crew2, 157585222), // OR667077 crew buy #2 — counts
+    log(LAUNCHPAD, crew1, 200000000), // same buyer again — still 1
+    log(LAUNCHPAD, '0x7777777777777777777777777777777777777777', 50000000), // below min — ignored
+    log(crew1, LAUNCHPAD, 309168138), // sell (buyer -> launchpad) — ignored
+    log(fleet1, '0x8888888888888888888888888888888888888888', 100000000), // not from launchpad — ignored
+    log(LAUNCHPAD, fleet1, 533804020), // our own buy — excluded (fleet)
+    log(LAUNCHPAD, creator, 150000000), // creator buying own token — excluded
+    { topics: [ethers.id('Approval(address,address,uint256)'), topic(LAUNCHPAD), topic(crew1)], data: ethers.toBeHex(min), blockNumber: 100 }, // wrong topic — ignored
+  ];
+  const out = qualifyingBuyersFromTransferLogs(logs, { launchpad: LAUNCHPAD, minTokensWei: min, exclude });
+  assert.deepEqual([...out].sort(), [crew2.toLowerCase(), crew1.toLowerCase()]);
+  assert.deepEqual([...qualifyingBuyersFromTransferLogs([], { launchpad: LAUNCHPAD, minTokensWei: min, exclude })], []);
+  assert.deepEqual([...qualifyingBuyersFromTransferLogs(null, { launchpad: LAUNCHPAD, minTokensWei: min, exclude })], []);
 });

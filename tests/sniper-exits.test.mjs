@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, opportunityBuyWei, progressBpsAtBuy, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, opportunityBuyWei, progressBpsAtBuy, qualifyingBuyersFromTrades, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -341,8 +341,8 @@ test('max holder share: even split passes, whale fails, sells reduce net', () =>
 });
 
 test('progress exit sells 100% on the curve at >=75% progress (sniper v2)', () => {
-  const opts = { currentValueWei: eth('0.011'), progressBps: 7500, progressExitBps: 7500, progressExitMinOutsideBps: 500 };
-  // Baseline 7000 bps at buy, now 7500: +500 bps outside buying -> fires.
+  const opts = { currentValueWei: eth('0.011'), progressBps: 7500, progressExitBps: 7500, progressExitMinOutsideBps: 500, outsideBuys: 2 };
+  // Baseline 7000 bps at buy, now 7500: +500 bps outside buying + 2 outside buys -> fires.
   assert.deepEqual(types(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, opts)), ['progress-exit-curve']);
   assert.equal(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, opts)[0].fractionBps, 10000);
   // Below the exit line: no progress exit (value +10% is below take-profit).
@@ -354,7 +354,7 @@ test('progress exit sells 100% on the curve at >=75% progress (sniper v2)', () =
 });
 
 test('progress exit needs outside progress after our buy — own buy pushing to 75% does not fire (OR9733218, user 2026-11-12)', () => {
-  const opts = { currentValueWei: eth('0.011'), progressBps: 7500, progressExitBps: 7500, progressExitMinOutsideBps: 500 };
+  const opts = { currentValueWei: eth('0.011'), progressBps: 7500, progressExitBps: 7500, progressExitMinOutsideBps: 500, outsideBuys: 2 };
   // OR9733218: our 0.075 buy pushed progress to 75% by itself, sold 18s
   // later at -0.00149 ETH. Baseline == current (delta 0) -> no exit.
   assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 7500 }), NOW, false, opts), []);
@@ -366,6 +366,38 @@ test('progress exit needs outside progress after our buy — own buy pushing to 
   assert.deepEqual(exitActionsFor(pos(), NOW, false, opts), []);
   // Below 75% even with a big outside delta -> no exit.
   assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 1000 }), NOW, false, { ...opts, progressBps: 7000 }), []);
+});
+
+test('progress exit needs 2 distinct outside buys — 1 buy or an uncounted scan does not fire (user 2026-11-13)', () => {
+  const base = { currentValueWei: eth('0.011'), progressBps: 7600, progressExitBps: 7500, progressExitMinOutsideBps: 500, progressExitMinBuys: 2, progressExitCapBps: 8500 };
+  // +600 bps outside buying, but only 1 outside buy counted -> holds.
+  assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, outsideBuys: 1 }), []);
+  // Same wallet buying twice is still 1 distinct buyer -> holds.
+  assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, outsideBuys: 1 }), []);
+  // Lookup failed (outsideBuys undefined) -> fail-closed, holds.
+  assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, outsideBuys: undefined }), []);
+  // 2 distinct outside buys -> fires, 100% in one sell.
+  const fired = exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, outsideBuys: 2 });
+  assert.deepEqual(types(fired), ['progress-exit-curve']);
+  assert.equal(fired[0].fractionBps, 10000);
+  // 3 buys also fires.
+  assert.deepEqual(types(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, outsideBuys: 3 })), ['progress-exit-curve']);
+});
+
+test('progress exit safety cap at 85% fires without the 2-buy count (user 2026-11-13)', () => {
+  const base = { currentValueWei: eth('0.011'), progressExitBps: 7500, progressExitMinOutsideBps: 500, progressExitMinBuys: 2, progressExitCapBps: 8500 };
+  // 8500 bps, +1500 outside, ZERO outside buys counted -> cap fires (a
+  // jackpot buy already ate ~67% of the curve; waiting would graduate it).
+  const fired = exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, progressBps: 8500, outsideBuys: 0 });
+  assert.deepEqual(types(fired), ['progress-exit-curve']);
+  assert.equal(fired[0].fractionBps, 10000);
+  // 8400 bps (below the cap) with only 1 buy -> still holds.
+  assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 7000 }), NOW, false, { ...base, progressBps: 8400, outsideBuys: 1 }), []);
+  // Cap still needs the outside-progress gate: 8500 with only +100 bps
+  // outside (our own buy pushed it there) -> holds.
+  assert.deepEqual(exitActionsFor(pos({ progressBpsAtBuy: 8400 }), NOW, false, { ...base, progressBps: 8500, outsideBuys: 0 }), []);
+  // Cap fires on the remainder after a take-profit half-sell too.
+  assert.deepEqual(types(exitActionsFor(pos({ soldBps: 5000, progressBpsAtBuy: 7000 }), NOW, false, { ...base, progressBps: 8500, outsideBuys: 0 })), ['progress-exit-curve']);
 });
 
 test('progressBpsAtBuy: pre-buy progress + our tokens share of the curve', () => {
@@ -438,6 +470,48 @@ test('lastTradeMsExcludingBuy ignores our buy tx, converts seconds to ms', () =>
   assert.equal(lastTradeMsExcludingBuy({ trades: [{ txHash: '0xAAA', timestamp: 1794416000 }], buyTx }), 0);
   assert.equal(lastTradeMsExcludingBuy({ trades: null, buyTx }), null);
   assert.equal(lastTradeMsExcludingBuy({ trades: [], buyTx }), 0);
+});
+
+test('qualifyingBuyersFromTrades counts only distinct outside buys >= min size after our buy (trade-list fallback)', () => {
+  const buyTx = '0xAAA';
+  const buyTs = 1794416000; // our buy, in seconds
+  const boughtAtMs = buyTs * 1000;
+  const exclude = new Set(['0x004218a3cff962910daa98c4566a1c4212ae4d4a', '0xbce48917c41bb45ad15f859e4bf0e4eea74bad5c']);
+  const t = (trader, side, nativeAmount, ts, txHash = '0xT') => ({ trader, side, nativeAmount, timestamp: ts, txHash });
+  const trades = [
+    t('0x1111111111111111111111111111111111111111', 'buy', '0.1', buyTs, buyTx), // our own buy — excluded
+    t('0x2222222222222222222222222222222222222222', 'buy', '0.054', buyTs + 60), // counts
+    t('0x2222222222222222222222222222222222222222', 'buy', '0.055', buyTs + 120), // same wallet — still 1
+    t('0x3333333333333333333333333333333333333333', 'buy', '0.03', buyTs + 180), // counts (exactly min)
+    t('0x4444444444444444444444444444444444444444', 'buy', '0.029', buyTs + 240), // below min — ignored
+    t('0x5555555555555555555555555555555555555555', 'buy', '0.06', buyTs - 60), // before our buy — ignored
+    t('0x6666666666666666666666666666666666666666', 'sell', '0.09', buyTs + 300), // sell — ignored
+    t('0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A', 'buy', '0.05', buyTs + 360), // excluded (guard wallet) — ignored
+  ];
+  const out = qualifyingBuyersFromTrades({ trades, buyTx, boughtAtMs, minNativeWei: eth('0.03'), exclude });
+  assert.deepEqual([...out].sort(), ['0x2222222222222222222222222222222222222222', '0x3333333333333333333333333333333333333333']);
+  assert.deepEqual([...qualifyingBuyersFromTrades({ trades: [], buyTx, boughtAtMs, minNativeWei: eth('0.03'), exclude })], []);
+  assert.deepEqual([...qualifyingBuyersFromTrades({ trades: null, buyTx, boughtAtMs, minNativeWei: eth('0.03'), exclude })], []);
+});
+
+test('config validation accepts the 2-buy confirmation fields, rejects bad values', () => {
+  const base = {
+    enabled: true, buyEth: '0.05', maxBuysPerDayUtc: null, maxProgressBps: 3000,
+    maxAgeMin: 10, minDistinctBuyers: 2, sniperWallet: 1, slippageBps: 100, gasReserveEth: '0.002',
+    maxHolderShareBps: 3000, progressExitBps: 7500, progressExitMinOutsideBps: 500,
+    progressExitMinBuys: 2, progressExitMinBuyTokens: '100000000', progressExitMinBuyEth: '0.03', progressExitCapBps: 8500,
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuys: 0 }).length > 0, '0 buys rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuys: 11 }).length > 0, '11 buys rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuys: '2' }).length > 0, 'string rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitCapBps: 7500 }).length > 0, 'cap == exit rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitCapBps: 7000 }).length > 0, 'cap < exit rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitCapBps: 10001 }).length > 0, 'cap > 10000 rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuyTokens: '0' }).length > 0, '0 tokens rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuyTokens: 'abc' }).length > 0, 'non-numeric rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuyEth: '0' }).length > 0, '0 ETH rejected');
+  assert.ok(validateSniperConfig({ ...base, progressExitMinBuyEth: 'abc' }).length > 0, 'non-numeric rejected');
 });
 
 test('config validation accepts noTradeExitMin 30, rejects 0', () => {

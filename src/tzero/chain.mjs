@@ -214,6 +214,74 @@ export async function getProgressBps(provider, token) {
   return launchpad(provider).progressBps(requireAddress(token, 'token'));
 }
 
+// ---- Outside-buy tracing from on-chain Transfer logs (user, 2026-11-13:
+// the progress exit waits for 2 distinct outside buys — counted from the
+// chain, not the Tzero indexer, which 503s often). A buy on the curve is
+// an ERC20 Transfer FROM the launchpad TO the buyer; a sell is the
+// reverse (buyer -> launchpad). Verified live on OR667077 (2026-11-13):
+// blocks 57926448 + 57926738 show launchpad -> 0x40EA... / 0x0C7d...
+// with the exact token amounts the API reported.
+export const TRANSFER_EVENT_TOPIC = ethers.id('Transfer(address,address,uint256)');
+const LOG_BLOCK_CHUNK = 200; // public RPC eth_getLogs limit (Base Sepolia)
+const MAX_LOG_CHUNKS = 120; // ~14h of blocks; positions cut-loss at 4h anyway
+
+/**
+ * Pure: distinct qualifying outside buyers from ERC20 Transfer logs.
+ * `logs` are ethers log objects ({ topics: [topic0, from, to], data,
+ * blockNumber }). Qualifies when the transfer is FROM `launchpad`,
+ * amount >= minTokensWei, and buyer not in `exclude` (lowercased set:
+ * our fleet wallets, guard wallet, token creator). Returns a Set of
+ * lowercased buyer addresses.
+ */
+export function qualifyingBuyersFromTransferLogs(logs, { launchpad, minTokensWei, exclude = new Set() }) {
+  const launch = String(launchpad ?? '').toLowerCase();
+  const min = BigInt(minTokensWei ?? 0n);
+  const out = new Set();
+  for (const log of logs ?? []) {
+    const topics = log?.topics ?? [];
+    if (topics[0] !== TRANSFER_EVENT_TOPIC) continue;
+    const from = `0x${String(topics[1] ?? '').slice(-40)}`.toLowerCase();
+    if (from !== launch) continue; // buys only (sells go TO the launchpad)
+    const to = `0x${String(topics[2] ?? '').slice(-40)}`.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(to)) continue;
+    if (exclude.has(to)) continue;
+    let amount = 0n;
+    try {
+      amount = BigInt(log?.data ?? '0');
+    } catch {
+      continue;
+    }
+    if (amount < min) continue;
+    out.add(to);
+  }
+  return out;
+}
+
+/**
+ * Live: distinct qualifying outside buyers of `token` since `fromBlock`
+ * (inclusive), paginated in 200-block chunks (public RPC limit).
+ * Returns { buyers: Set, checkedBlock }. Throws on RPC failure — the
+ * caller falls back to the trade list / fails closed.
+ */
+export async function countOutsideBuys(provider, token, fromBlock, { launchpad, minTokensWei, exclude = new Set(), toBlock = null } = {}) {
+  const to = toBlock ?? (await provider.getBlockNumber());
+  const buyers = new Set();
+  let checkedBlock = Number(fromBlock);
+  let chunks = 0;
+  for (let start = Number(fromBlock); start <= to && chunks < MAX_LOG_CHUNKS; start += LOG_BLOCK_CHUNK, chunks++) {
+    const end = Math.min(start + LOG_BLOCK_CHUNK - 1, to);
+    const logs = await provider.getLogs({
+      address: requireAddress(token, 'token'),
+      topics: [TRANSFER_EVENT_TOPIC],
+      fromBlock: start,
+      toBlock: end,
+    });
+    for (const b of qualifyingBuyersFromTransferLogs(logs, { launchpad, minTokensWei, exclude })) buyers.add(b);
+    checkedBlock = end;
+  }
+  return { buyers, checkedBlock };
+}
+
 // NOTE: quoteBuy / quoteSell revert with "GRADUATED" once a token has
 // graduated (liftoff) — quotes only work while the token is still on the
 // curve. Verified live on $T0 (graduated, progressBps 10000).
