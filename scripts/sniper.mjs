@@ -47,7 +47,7 @@ import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
 import {
   buyWeiOf,
   buyWeiRange,
-  randomBuyWei,
+  opportunityBuyWei,
   dailyLossLimitReached,
   distinctBuyers,
   distinctTraders,
@@ -439,9 +439,13 @@ async function main() {
       console.log(`  skip: daily loss limit reached — no buy for $${c.symbol ?? '?'}.`);
       continue;
     }
-    const est = estimateSniperPoints(config.buyEth ?? '0.01');
+    // Opportunity sizing (user, 2026-11-12: "bukan acak tapi lihat
+    // peluang"): jackpot <10% progress buys max, OR-crew / GB-pattern
+    // buys the crew size, everything else buys min.
+    const { wei: buyWeiForThis, tier: buyTier } = opportunityBuyWei({ config, candidate: c });
+    const est = estimateSniperPoints(ethers.formatEther(buyWeiForThis));
     // eslint-disable-next-line no-console
-    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
+    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Size ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}]. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
     // Rotation: this candidate's buy goes to the next funded wallet in
     // turn (anchor advances only on a successful live buy).
     const buyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
@@ -451,12 +455,9 @@ async function main() {
       continue;
     }
     const { slot: buySlot, signer: buySigner } = walletFor(buyIndex);
-    // Anti-sybil: each buy picks its own size in [buyEthMin, buyEthMax]
-    // (0.05-0.10 ETH, avg 0.075) instead of the identical 0.05 every time.
-    const buyWeiForThis = randomBuyWei({ config });
     if (!live) {
       // eslint-disable-next-line no-console
-      console.log(`  [dry-run] would buy ${ethers.formatEther(buyWeiForThis)} ETH with wallet #${buyIndex}.`);
+      console.log(`  [dry-run] would buy ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}] with wallet #${buyIndex}.`);
       continue;
     }
     const balance = await withRetry(() => provider.getBalance(buySlot.address));
@@ -491,7 +492,7 @@ async function main() {
     state.lastSniperWalletIndex = buyIndex;
     boughtTokens.add(c.token.toLowerCase());
     // eslint-disable-next-line no-console
-    console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
+    console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}] of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
     await sleep(200);
   }
 

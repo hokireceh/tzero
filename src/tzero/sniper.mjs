@@ -113,6 +113,29 @@ export function validateSniperConfig(config) {
       if ((maxWei - minWei) % ethers.parseEther('0.001') !== 0n) errors.push('buyEthMax - buyEthMin must be a multiple of 0.001 ETH');
     }
   }
+  // Opportunity sizing (user, 2026-11-12: "bukan acak tapi lihat
+  // peluang" — size follows the setup, not a dice roll): the jackpot
+  // progress threshold and the crew-tier size must sit inside the
+  // [buyEthMin, buyEthMax] bounds.
+  if (config.buySizeJackpotBps !== undefined && (typeof config.buySizeJackpotBps !== 'number' || !Number.isInteger(config.buySizeJackpotBps) || config.buySizeJackpotBps < 1 || config.buySizeJackpotBps > 10000)) {
+    errors.push('buySizeJackpotBps must be an integer between 1 and 10000 (progress below it buys the max size)');
+  }
+  if (config.buySizeCrewEth !== undefined) {
+    let crewWei = null;
+    try {
+      crewWei = ethers.parseEther(String(config.buySizeCrewEth));
+    } catch {
+      errors.push('buySizeCrewEth must be a valid ETH amount string (e.g. "0.075")');
+    }
+    if (crewWei !== null) {
+      let range = null;
+      try { range = buyWeiRange(config); } catch { range = null; }
+      if (range) {
+        if (crewWei < range.minWei || crewWei > range.maxWei) errors.push('buySizeCrewEth must be within [buyEthMin, buyEthMax]');
+        if ((crewWei - range.minWei) % ethers.parseEther('0.001') !== 0n) errors.push('buySizeCrewEth must be a multiple of 0.001 ETH above buyEthMin');
+      }
+    }
+  }
   // Daily buy cap: null/undefined = NO CAP (user, 2026-11-11: "gada
   // kuota, jalan 24/7 realtime sampai TGE"). When set, it must be an
   // integer >= 1. The 5% daily loss guard remains the safety brake.
@@ -194,11 +217,11 @@ export function buyWeiOf(config) {
 }
 
 /**
- * Anti-sybil buy-size range (user, 2026-11-12: delegated — the identical
- * 0.05 ETH sniper buy on every token is an "identical size" fingerprint).
- * When buyEthMin + buyEthMax are set, returns { minWei, maxWei }; else
- * null (fixed buyEth). The range keeps crew +150 (all sizes >= 0.01 ETH)
- * and fuel ~40-60 pts (avg 50, same as the fixed 0.05).
+ * Buy-size bounds (user, 2026-11-12: sizing follows the opportunity,
+ * not a dice roll — see opportunityBuyWei). When buyEthMin + buyEthMax
+ * are set, returns { minWei, maxWei }; else null (fixed buyEth). The
+ * bounds keep crew +150 (all sizes >= 0.01 ETH); fuel scales with size
+ * (~50 pts at 0.05, ~75 at 0.075, ~100 at 0.10, if held 60 min).
  */
 export function buyWeiRange(config) {
   if (config?.buyEthMin === undefined || config?.buyEthMax === undefined) return null;
@@ -209,18 +232,29 @@ export function buyWeiRange(config) {
 }
 
 /**
- * Per-buy size: uniform random in [buyEthMin, buyEthMax] in 0.001 ETH
- * steps (51 distinct sizes for 0.05-0.10), so buys no longer share one
- * exact amount. Falls back to the fixed buyEth when no range is set.
- * `random` is injectable for tests.
+ * Opportunity sizing (user, 2026-11-12: "bukan acak tapi lihat
+ * peluang" — the buy size follows the setup, not a dice roll).
+ * Deterministic tiers from the candidate the scan already measured:
+ * - jackpot: progress below buySizeJackpotBps (default 1000 = 10%) —
+ *   the best multiple to the 75% exit (entry 10% -> 2.02x at 80%) —
+ *   buys the max size (buyEthMax).
+ * - crew: OR-crew / GB-pattern candidate (scheduled follow-through
+ *   buying is our exit liquidity) — buys buySizeCrewEth (default 0.075).
+ * - standard: everything else that passes the filters — buys the min
+ *   size (buyEthMin).
+ * Jackpot beats crew when both apply. Falls back to the fixed buyEth
+ * when no range is set. Returns { wei, tier }.
  */
-export function randomBuyWei({ config, random = Math.random }) {
+export function opportunityBuyWei({ config, candidate }) {
   const range = buyWeiRange(config);
-  if (!range) return buyWeiOf(config);
-  const stepWei = ethers.parseEther('0.001');
-  const steps = (range.maxWei - range.minWei) / stepWei;
-  const k = Math.floor(random() * (Number(steps) + 1));
-  return range.minWei + BigInt(k) * stepWei;
+  if (!range) return { wei: buyWeiOf(config), tier: 'fixed' };
+  const progressBps = Number(candidate?.progressBps ?? 10000);
+  const jackpotBps = config?.buySizeJackpotBps ?? 1000;
+  if (progressBps < jackpotBps) return { wei: range.maxWei, tier: 'jackpot' };
+  if (candidate?.crew === true || candidate?.gbPattern === true) {
+    return { wei: ethers.parseEther(String(config?.buySizeCrewEth ?? '0.075')), tier: 'crew' };
+  }
+  return { wei: range.minWei, tier: 'standard' };
 }
 
 /**

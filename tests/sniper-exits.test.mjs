@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, randomBuyWei, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, opportunityBuyWei, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -131,22 +131,24 @@ test('validateSniperConfig accepts the new fields, rejects out-of-range', () => 
   }
 });
 
-test('randomBuyWei: uniform in [buyEthMin, buyEthMax] in 0.001 steps, falls back to fixed buyEth', () => {
-  const cfg = { buyEth: '0.05', buyEthMin: '0.04', buyEthMax: '0.06' };
-  assert.deepEqual(buyWeiRange(cfg), { minWei: eth('0.04'), maxWei: eth('0.06') });
-  assert.equal(buyWeiRange({ buyEth: '0.05' }), null);
-  // Deterministic edges: random 0 -> min, random ~1 -> max.
-  assert.equal(randomBuyWei({ config: cfg, random: () => 0 }), eth('0.04'));
-  assert.equal(randomBuyWei({ config: cfg, random: () => 0.9999 }), eth('0.06'));
-  assert.equal(randomBuyWei({ config: cfg, random: () => 0.5 }), eth('0.05'));
-  // Every sampled size is a 0.001 multiple inside the range.
-  for (let i = 0; i < 200; i++) {
-    const w = randomBuyWei({ config: cfg });
-    assert.ok(w >= eth('0.04') && w <= eth('0.06'), `size ${w} in range`);
-    assert.equal((w - eth('0.04')) % eth('0.001'), 0n, '0.001 step');
-  }
+test('opportunityBuyWei: deterministic tiers by setup — jackpot <10% buys max, crew/GB-pattern buys crew size, else min', () => {
+  const cfg = { buyEth: '0.05', buyEthMin: '0.05', buyEthMax: '0.10', buySizeJackpotBps: 1000, buySizeCrewEth: '0.075' };
+  assert.deepEqual(buyWeiRange(cfg), { minWei: eth('0.05'), maxWei: eth('0.10') });
+  // Jackpot: progress below 1000 bps buys max, even for a plain token.
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 0 } }), { wei: eth('0.10'), tier: 'jackpot' });
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 999 } }), { wei: eth('0.10'), tier: 'jackpot' });
+  // Jackpot beats crew when both apply.
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 500, crew: true } }), { wei: eth('0.10'), tier: 'jackpot' });
+  // Crew / GB-pattern at higher progress buys the crew size.
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 2000, crew: true } }), { wei: eth('0.075'), tier: 'crew' });
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 4000, gbPattern: true } }), { wei: eth('0.075'), tier: 'crew' });
+  // Boundary: exactly 1000 bps is NOT jackpot; plain candidates buy min.
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 1000 } }), { wei: eth('0.05'), tier: 'standard' });
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: { progressBps: 2500 } }), { wei: eth('0.05'), tier: 'standard' });
+  // Missing progress fails safe to standard (never max on unknown data).
+  assert.deepEqual(opportunityBuyWei({ config: cfg, candidate: {} }), { wei: eth('0.05'), tier: 'standard' });
   // No range -> fixed buyEth.
-  assert.equal(randomBuyWei({ config: { buyEth: '0.05' } }), eth('0.05'));
+  assert.deepEqual(opportunityBuyWei({ config: { buyEth: '0.05' }, candidate: { progressBps: 100 } }), { wei: eth('0.05'), tier: 'fixed' });
 });
 
 test('validateSniperConfig: buy-size range must be valid, >= 0.01, min <= max, 0.001 multiple', () => {
@@ -168,6 +170,31 @@ test('validateSniperConfig: buy-size range must be valid, >= 0.01, min <= max, 0
   assert.ok(validateSniperConfig({ ...base, buyEthMax: '0.0605' }).length > 0, 'non-0.001-multiple range rejected');
   assert.ok(validateSniperConfig({ ...base, buyEthMin: 'abc' }).length > 0, 'non-numeric min rejected');
   assert.ok(validateSniperConfig({ ...base, buyEthMin: undefined, buyEthMax: '0.06' }).length > 0, 'max without min rejected');
+});
+
+test('validateSniperConfig: opportunity-sizing fields must sit inside the buy-size range', () => {
+  const base = {
+    enabled: true,
+    buyEth: '0.05',
+    maxProgressBps: 3000,
+    maxAgeMin: 10,
+    minDistinctBuyers: 2,
+    sniperWallet: 1,
+    slippageBps: 100,
+    gasReserveEth: '0.002',
+    buyEthMin: '0.05',
+    buyEthMax: '0.10',
+    buySizeJackpotBps: 1000,
+    buySizeCrewEth: '0.075',
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  assert.ok(validateSniperConfig({ ...base, buySizeCrewEth: '0.11' }).length > 0, 'crew size above max rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeCrewEth: '0.04' }).length > 0, 'crew size below min rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeCrewEth: '0.0755' }).length > 0, 'crew size off the 0.001 step rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeCrewEth: 'abc' }).length > 0, 'non-numeric crew size rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeJackpotBps: 0 }).length > 0, 'jackpot threshold 0 rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeJackpotBps: 10001 }).length > 0, 'jackpot threshold >10000 rejected');
+  assert.ok(validateSniperConfig({ ...base, buySizeJackpotBps: '1000' }).length > 0, 'jackpot threshold as string rejected');
 });
 
 test('sniper wallet rotates round-robin across all funded wallets (full cycle)', () => {
