@@ -210,7 +210,7 @@ export function buyWeiRange(config) {
 
 /**
  * Per-buy size: uniform random in [buyEthMin, buyEthMax] in 0.001 ETH
- * steps (21 distinct sizes for 0.04-0.06), so buys no longer share one
+ * steps (51 distinct sizes for 0.05-0.10), so buys no longer share one
  * exact amount. Falls back to the fixed buyEth when no range is set.
  * `random` is injectable for tests.
  */

@@ -452,7 +452,7 @@ async function main() {
     }
     const { slot: buySlot, signer: buySigner } = walletFor(buyIndex);
     // Anti-sybil: each buy picks its own size in [buyEthMin, buyEthMax]
-    // (0.04-0.06 ETH, avg 0.05) instead of the identical 0.05 every time.
+    // (0.05-0.10 ETH, avg 0.075) instead of the identical 0.05 every time.
     const buyWeiForThis = randomBuyWei({ config });
     if (!live) {
       // eslint-disable-next-line no-console
