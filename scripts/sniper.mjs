@@ -78,7 +78,11 @@ import {
 } from '../src/tzero/sniper.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const configPath = join(root, 'config', 'sniper.json');
+// TZERO_SNIPER_CONFIG_FILE lets a server run a role-specific config (e.g.
+// 'sniper-guard.json' on the guard-wallet server, per the mirror rule:
+// blockedTraders = the 20 fleet wallets there) without touching the fleet's
+// config/sniper.json. Default is unchanged: 'sniper.json'.
+const configPath = join(root, 'config', process.env.TZERO_SNIPER_CONFIG_FILE ?? 'sniper.json');
 const statePath = join(root, 'state', 'sniper.json');
 const gbStatePath = join(root, 'state', 'gb.json');
 const gbQueuePath = join(root, 'state', 'gb-queue.json');
