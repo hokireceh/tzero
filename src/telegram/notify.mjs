@@ -6,6 +6,9 @@
 // Token + chat id come ONLY from the user (environment variables). Never
 // commit them, never log the token.
 const TELEGRAM_API = 'https://api.telegram.org';
+// A Telegram call must never hang a scan: 10s is plenty for sendMessage /
+// editMessageText, and the callers treat a timeout like any other failure.
+export const TELEGRAM_TIMEOUT_MS = 10000;
 
 /** Escape HTML-sensitive characters for parse_mode 'HTML' (pure). */
 export function escapeHtml(text) {
@@ -31,6 +34,7 @@ async function callApi(token, method, body) {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(body ?? {}),
+    signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || data.ok !== true) {
@@ -38,6 +42,36 @@ async function callApi(token, method, body) {
     throw new Error(`Telegram API ${method} failed: ${detail}`);
   }
   return data.result;
+}
+
+/**
+ * Throttled sender factory: Telegram allows ~1 message/sec to the same
+ * chat, so a burst (a buy + several sells in one scan) would otherwise
+ * lose alerts to rate-limit errors. Calls are serialized through a
+ * promise chain with at least `minGapMs` between sends. A failed send
+ * never blocks the next one (the chain survives rejections); the
+ * returned promise still rejects to its caller so failures stay visible.
+ * Pure factory — testable with a fake sender.
+ */
+export function createThrottledSender(send, minGapMs = 1100) {
+  let chain = Promise.resolve();
+  let lastSentAt = 0;
+  return (args) => {
+    const run = chain.then(async () => {
+      const wait = minGapMs - (Date.now() - lastSentAt);
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      try {
+        return await send(args);
+      } finally {
+        // Space attempts, not just successes — a failed send still counts
+        // against the per-chat rate limit.
+        lastSentAt = Date.now();
+      }
+    });
+    // Keep the chain alive even if one send fails.
+    chain = run.catch(() => {});
+    return run;
+  };
 }
 
 /** GET-equivalent health check: GET /bot<token>/getMe, no parameters. */

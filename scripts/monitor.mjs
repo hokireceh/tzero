@@ -78,11 +78,10 @@ export function formatEvent(event) {
   }
 }
 
-/** ONE status card per chat: send once, then editMessageText on every run
- * (user, 2026-11-12: no new-message spam). Falls back to a fresh send when
- * the old card is gone (deleted, or too old to edit). Never fatal. */
-export async function upsertStatusCard(env, state, events, walletBalanceEth) {
-  const creds = { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID };
+/** Pure: the status card text (no timestamp line — Telegram already shows
+ * when the message was last edited, and a clock line would make the text
+ * differ on every run, defeating the skip-unchanged check below). */
+export function formatStatusCard({ state, events, walletBalanceEth }) {
   const lines = ['🛰 <b>Tzero monitor</b>'];
   if (events.length > 0) {
     lines.push('<b>Baru:</b>');
@@ -92,23 +91,36 @@ export async function upsertStatusCard(env, state, events, walletBalanceEth) {
   lines.push(`👑 King: ${king}`);
   lines.push(`🚀 Liftoffs: ${state.liftoffs ?? '—'}`);
   if (walletBalanceEth != null) lines.push(`💰 Wallet #1: <b>${walletBalanceEth}</b> test ETH`);
-  const updated = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-  lines.push(`<i>updated ${updated}</i>`);
-  const text = lines.join('\n');
+  return lines.join('\n');
+}
+
+/** ONE status card per chat: send once, then editMessageText on every run
+ * (user, 2026-11-12: no new-message spam). Falls back to a fresh send when
+ * the old card is gone (deleted, or too old to edit). Skips the API call
+ * entirely when the text is unchanged since the last card (fix, 2026-11-13:
+ * the old code edited on every run even with nothing new). Never fatal. */
+export async function upsertStatusCard(env, state, events, walletBalanceEth) {
+  const creds = { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID };
+  const text = formatStatusCard({ state, events, walletBalanceEth });
 
   const saved = state.statusMessage;
   if (saved?.messageId) {
+    if (saved.text === text) return; // unchanged — no API call at all
     try {
       await editMessageText({ ...creds, messageId: saved.messageId, text });
+      state.statusMessage = { ...saved, text };
       return;
     } catch (err) {
-      if (/message is not modified/i.test(err.message)) return;
+      if (/message is not modified/i.test(err.message)) {
+        state.statusMessage = { ...saved, text };
+        return;
+      }
       // eslint-disable-next-line no-console
       console.log(`  [telegram] edit failed (${err.message}) — sending a new card.`);
     }
   }
   const sent = await sendMessage({ ...creds, text });
-  state.statusMessage = { chatId: String(creds.chatId), messageId: sent.message_id };
+  state.statusMessage = { chatId: String(creds.chatId), messageId: sent.message_id, text };
   // eslint-disable-next-line no-console
   console.log(`  [telegram] status card sent (message_id ${sent.message_id}).`);
 }
