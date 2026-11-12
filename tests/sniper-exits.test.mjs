@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { blockedTrader, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, randomBuyWei, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -131,6 +131,45 @@ test('validateSniperConfig accepts the new fields, rejects out-of-range', () => 
   }
 });
 
+test('randomBuyWei: uniform in [buyEthMin, buyEthMax] in 0.001 steps, falls back to fixed buyEth', () => {
+  const cfg = { buyEth: '0.05', buyEthMin: '0.04', buyEthMax: '0.06' };
+  assert.deepEqual(buyWeiRange(cfg), { minWei: eth('0.04'), maxWei: eth('0.06') });
+  assert.equal(buyWeiRange({ buyEth: '0.05' }), null);
+  // Deterministic edges: random 0 -> min, random ~1 -> max.
+  assert.equal(randomBuyWei({ config: cfg, random: () => 0 }), eth('0.04'));
+  assert.equal(randomBuyWei({ config: cfg, random: () => 0.9999 }), eth('0.06'));
+  assert.equal(randomBuyWei({ config: cfg, random: () => 0.5 }), eth('0.05'));
+  // Every sampled size is a 0.001 multiple inside the range.
+  for (let i = 0; i < 200; i++) {
+    const w = randomBuyWei({ config: cfg });
+    assert.ok(w >= eth('0.04') && w <= eth('0.06'), `size ${w} in range`);
+    assert.equal((w - eth('0.04')) % eth('0.001'), 0n, '0.001 step');
+  }
+  // No range -> fixed buyEth.
+  assert.equal(randomBuyWei({ config: { buyEth: '0.05' } }), eth('0.05'));
+});
+
+test('validateSniperConfig: buy-size range must be valid, >= 0.01, min <= max, 0.001 multiple', () => {
+  const base = {
+    enabled: true,
+    buyEth: '0.05',
+    maxProgressBps: 3000,
+    maxAgeMin: 10,
+    minDistinctBuyers: 2,
+    sniperWallet: 1,
+    slippageBps: 100,
+    gasReserveEth: '0.002',
+    buyEthMin: '0.04',
+    buyEthMax: '0.06',
+  };
+  assert.deepEqual(validateSniperConfig(base), []);
+  assert.ok(validateSniperConfig({ ...base, buyEthMin: '0.009' }).length > 0, 'min below 0.01 rejected (crew)');
+  assert.ok(validateSniperConfig({ ...base, buyEthMin: '0.07' }).length > 0, 'min above max rejected');
+  assert.ok(validateSniperConfig({ ...base, buyEthMax: '0.0605' }).length > 0, 'non-0.001-multiple range rejected');
+  assert.ok(validateSniperConfig({ ...base, buyEthMin: 'abc' }).length > 0, 'non-numeric min rejected');
+  assert.ok(validateSniperConfig({ ...base, buyEthMin: undefined, buyEthMax: '0.06' }).length > 0, 'max without min rejected');
+});
+
 test('sniper wallet rotates round-robin across all funded wallets (full cycle)', () => {
   const funded = [1, 2, 3, 4, 5];
   assert.equal(nextSniperWalletIndex({ lastIndex: null, fundedIndices: funded }), 1);
@@ -248,6 +287,15 @@ test('isCrewToken: OR symbol, watched trader, watched feed actor all count', () 
   assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [{ trader: '0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A' }], feedItems: [], token: tok, watchCreators: CREW }), false);
   assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [{ token: tok, actor: CREW[0] }], token: '0x' + 'b'.repeat(40), watchCreators: CREW }), false);
   assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [], token: tok, watchCreators: [] }), false);
+});
+
+test('isCrewToken: fresh OR token with zero trades still counts as crew (0-buyer entry, user 2026-11-12)', () => {
+  // An OR token seen via its feed `create` event has no trades yet — the
+  // crew bypass must still fire on the symbol alone, so the sniper can
+  // enter before the first buyer. A non-OR token with zero trades stays out.
+  const tok = '0x' + 'a'.repeat(40);
+  assert.equal(isCrewToken({ symbol: 'OR9999999', trades: [], feedItems: [], token: tok, watchCreators: CREW }), true);
+  assert.equal(isCrewToken({ symbol: 'PLAIN', trades: [], feedItems: [], token: tok, watchCreators: CREW }), false);
 });
 
 test('max holder share: even split passes, whale fails, sells reduce net', () => {
@@ -386,6 +434,17 @@ test('gbPatternBuy: single GB-sized buyer matches, two buyers or wrong size do n
   assert.equal(gbPatternBuy({ trades: soldSome, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }).buyer, '0xslot0');
 });
 
+test('gbPatternBuy: 0.054 ETH crew slot-0 buy qualifies at the widened 0.06 max (user 2026-11-12)', () => {
+  // OR8139045: watched crew wallets #1/#2 bought 0.0537/0.0538 ETH each —
+  // just above the old 0.05 cap, so the GB-pattern missed it. Window is
+  // now 0.01-0.06 ETH (config gbPatternBuyEthMax 0.06).
+  const crew = [{ trader: '0xCREW1', side: 'buy', tokenAmount: '100', nativeAmount: '0.0538' }];
+  assert.equal(gbPatternBuy({ trades: crew, minEthWei: eth('0.01'), maxEthWei: eth('0.06') }).buyer, '0xcrew1');
+  assert.equal(gbPatternBuy({ trades: crew, minEthWei: eth('0.01'), maxEthWei: eth('0.05') }), null);
+  const tooBig = [{ trader: '0xCREW1', side: 'buy', tokenAmount: '100', nativeAmount: '0.07' }];
+  assert.equal(gbPatternBuy({ trades: tooBig, minEthWei: eth('0.01'), maxEthWei: eth('0.06') }), null);
+});
+
 test('anomaly exit fires when a significant holder dumped >20% (user 2026-11-12)', () => {
   const actions = exitActionsFor(pos(), NOW, false, { worstSellFracBps: 2500 });
   assert.deepEqual(types(actions), ['anomaly-sell-curve']);
@@ -403,11 +462,13 @@ test('config validation accepts holder-sell and GB-pattern fields, rejects bad v
     enabled: true, buyEth: '0.05', maxBuysPerDayUtc: null, maxProgressBps: 3000,
     maxAgeMin: 10, minDistinctBuyers: 2, sniperWallet: 1, slippageBps: 100, gasReserveEth: '0.002',
     maxHolderShareBps: 3000, progressExitBps: 7500, noTradeExitMin: 30,
-    maxSellFracBps: 2000, gbPatternSingleBuyer: true, gbPatternBuyEthMin: '0.01', gbPatternBuyEthMax: '0.05',
+    maxSellFracBps: 2000, gbPatternSingleBuyer: true, gbPatternBuyEthMin: '0.01', gbPatternBuyEthMax: '0.06',
+    crewSingleBuyer: true,
   };
   assert.deepEqual(validateSniperConfig(base), []);
   assert.ok(validateSniperConfig({ ...base, maxSellFracBps: 0 }).length > 0);
   assert.ok(validateSniperConfig({ ...base, maxSellFracBps: 10001 }).length > 0);
   assert.ok(validateSniperConfig({ ...base, gbPatternSingleBuyer: 'yes' }).length > 0);
+  assert.ok(validateSniperConfig({ ...base, crewSingleBuyer: 'yes' }).length > 0);
   assert.ok(validateSniperConfig({ ...base, gbPatternBuyEthMin: 'abc' }).length > 0);
 });

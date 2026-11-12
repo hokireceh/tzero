@@ -91,6 +91,28 @@ export function validateSniperConfig(config) {
   if (buyWei !== null && buyWei > 0n && buyWei < ethers.parseEther('0.0005')) {
     errors.push('buyEth below 0.0005 ETH earns 0 points (fuel minimum) — use 0.05 to unlock crew +150');
   }
+  // Anti-sybil buy-size range (optional): buyEthMin/buyEthMax must be
+  // valid ETH strings with min <= max, min >= 0.01 (crew +150 needs
+  // >=0.01 ETH), and (max - min) a multiple of the 0.001 ETH step.
+  if (config.buyEthMin !== undefined || config.buyEthMax !== undefined) {
+    let minWei = null;
+    let maxWei = null;
+    try {
+      minWei = ethers.parseEther(String(config.buyEthMin ?? ''));
+    } catch {
+      errors.push('buyEthMin must be a valid ETH amount string (e.g. "0.04")');
+    }
+    try {
+      maxWei = ethers.parseEther(String(config.buyEthMax ?? ''));
+    } catch {
+      errors.push('buyEthMax must be a valid ETH amount string (e.g. "0.06")');
+    }
+    if (minWei !== null && maxWei !== null) {
+      if (minWei < ethers.parseEther('0.01')) errors.push('buyEthMin below 0.01 ETH loses crew +150 — use >= 0.01');
+      if (minWei > maxWei) errors.push('buyEthMin must be <= buyEthMax');
+      if ((maxWei - minWei) % ethers.parseEther('0.001') !== 0n) errors.push('buyEthMax - buyEthMin must be a multiple of 0.001 ETH');
+    }
+  }
   // Daily buy cap: null/undefined = NO CAP (user, 2026-11-11: "gada
   // kuota, jalan 24/7 realtime sampai TGE"). When set, it must be an
   // integer >= 1. The 5% daily loss guard remains the safety brake.
@@ -133,6 +155,9 @@ export function validateSniperConfig(config) {
   if (config.gbPatternSingleBuyer !== undefined && typeof config.gbPatternSingleBuyer !== 'boolean') {
     errors.push('gbPatternSingleBuyer must be a boolean');
   }
+  if (config.crewSingleBuyer !== undefined && typeof config.crewSingleBuyer !== 'boolean') {
+    errors.push('crewSingleBuyer must be a boolean');
+  }
   for (const field of ['gbPatternBuyEthMin', 'gbPatternBuyEthMax']) {
     if (config[field] !== undefined) {
       try {
@@ -166,6 +191,36 @@ export function validateSniperConfig(config) {
 /** Parse buyEth to wei; throws on invalid input. */
 export function buyWeiOf(config) {
   return ethers.parseEther(String(config.buyEth));
+}
+
+/**
+ * Anti-sybil buy-size range (user, 2026-11-12: delegated — the identical
+ * 0.05 ETH sniper buy on every token is an "identical size" fingerprint).
+ * When buyEthMin + buyEthMax are set, returns { minWei, maxWei }; else
+ * null (fixed buyEth). The range keeps crew +150 (all sizes >= 0.01 ETH)
+ * and fuel ~40-60 pts (avg 50, same as the fixed 0.05).
+ */
+export function buyWeiRange(config) {
+  if (config?.buyEthMin === undefined || config?.buyEthMax === undefined) return null;
+  return {
+    minWei: ethers.parseEther(String(config.buyEthMin)),
+    maxWei: ethers.parseEther(String(config.buyEthMax)),
+  };
+}
+
+/**
+ * Per-buy size: uniform random in [buyEthMin, buyEthMax] in 0.001 ETH
+ * steps (21 distinct sizes for 0.04-0.06), so buys no longer share one
+ * exact amount. Falls back to the fixed buyEth when no range is set.
+ * `random` is injectable for tests.
+ */
+export function randomBuyWei({ config, random = Math.random }) {
+  const range = buyWeiRange(config);
+  if (!range) return buyWeiOf(config);
+  const stepWei = ethers.parseEther('0.001');
+  const steps = (range.maxWei - range.minWei) / stepWei;
+  const k = Math.floor(random() * (Number(steps) + 1));
+  return range.minWei + BigInt(k) * stepWei;
 }
 
 /**
@@ -340,7 +395,7 @@ export function maxSellFracBps({ trades, minBoughtShareBps = 1000 }) {
  * become our exit liquidity, while our 0.05 buy compresses their timeline
  * and threatens their 60-min holds). A token matches when exactly ONE
  * distinct buyer has bought, and that buyer's total bought native amount
- * is within [minEthWei, maxEthWei] (GB slot-0 size, default 0.01-0.05
+ * is within [minEthWei, maxEthWei] (GB slot-0 size, default 0.01-0.06
  * ETH). Returns { buyer, boughtNativeWei } or null. The caller must also
  * verify buyer !== creator (a creator buying their own token is not a
  * GB) and apply the normal holder-sell check. A GB token in its first
@@ -454,7 +509,7 @@ export function isCrewToken({ symbol, trades, feedItems, token, watchCreators })
 /**
  * Shape check for the feed watcher: does this token look like a crew/GB
  * token — OR-series symbol, a watched creator among its feed actors, or
- * exactly one distinct buyer in the feed with a GB-sized buy (0.01–0.05
+ * exactly one distinct buyer in the feed with a GB-sized buy (0.01–0.06
  * ETH — the GB slot-0 shape)? No age check here; use isHotFreshToken
  * for the full fresh+shape test.
  */

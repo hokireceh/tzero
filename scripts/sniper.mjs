@@ -46,6 +46,8 @@ import {
 import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
 import {
   buyWeiOf,
+  buyWeiRange,
+  randomBuyWei,
   dailyLossLimitReached,
   distinctBuyers,
   distinctTraders,
@@ -195,7 +197,9 @@ async function main() {
     // eslint-disable-next-line no-console
     console.log(`Dry-run note — config incomplete, nothing would be bought:\n- ${errors.join('\n- ')}`);
   }
-  const buyWei = errors.length > 0 ? 0n : buyWeiOf(config);
+  // Anti-sybil: the funded-wallet check uses the MAX buy size, so a
+  // wallet picked here can afford any randomized size in the range.
+  const buyWei = errors.length > 0 ? 0n : (buyWeiRange(config)?.maxWei ?? buyWeiOf(config));
   const reserveWei = ethers.parseEther(String(config.gasReserveEth ?? '0.002'));
   // Sniper wallets rotate round-robin across ALL funded wallets (user,
   // 2026-11-11: "semuanya muter bulat"). Funded = balance covers a buy +
@@ -258,11 +262,28 @@ async function main() {
     // GB-pattern bypass (user, 2026-11-12: disrupt other crews' GBs —
     // a GB token in its first 10 min has only its slot-0 buyer, so it can
     // never pass minDistinctBuyers: 2). A single buyer whose total buy is
-    // GB-sized (default 0.01-0.05 ETH) and who is NOT the creator counts
+    // GB-sized (default 0.01-0.06 ETH) and who is NOT the creator counts
     // as a GB-pattern candidate. Fail-closed: creator check failing
     // rejects the candidate. The 30-min no-trade exit caps the downside
     // (~-0.001 ETH) if the crew never follows.
+    // Crew single-buyer bypass (user, 2026-11-12 18:20 WIB: "mending
+    // rugi fee daripada jadi exit liq" — waiting for a 2nd distinct buyer
+    // makes us the crew's exit liquidity; OR8139045 graduated ~1 min
+    // after its first buys by watched crew wallets #1/#2 at 0.054 ETH
+    // each). A single-buyer token that is OR-series / watched-crew counts
+    // as a candidate on 1 buyer when crewSingleBuyer is true. This also
+    // covers ZERO buyers (user, 2026-11-12 18:30 WIB: OR boleh masuk
+    // walau belum ada pembeli): a fresh OR token seen via its feed
+    // `create` event has no trades yet, and isCrewToken returns true on
+    // the OR symbol alone — so it passes here with missionTrades = [].
+    // Fail-closed: needs missionTrades (fetched above) to verify crew-ness;
+    // a failed lookup (null) still rejects, and a non-OR token with zero
+    // buyers stays rejected. Holder-share is skipped for these exactly like
+    // GB-pattern (one buyer owns ~100% by construction); the holder-SELL
+    // check below is the guard, and the 30-min no-trade exit caps the
+    // downside (~-0.001 ETH) if nobody follows.
     let gbPattern = false;
+    let crewSingleBuyer = false;
     if (buyers.size < (config.minDistinctBuyers ?? 2)) {
       let gbReject = null;
       if (config.gbPatternSingleBuyer !== false && missionTrades !== null) {
@@ -283,7 +304,10 @@ async function main() {
           }
         }
       }
-      if (!gbPattern) {
+      if (!gbPattern && config.crewSingleBuyer === true && missionTrades !== null) {
+        crewSingleBuyer = isCrewToken({ symbol: entry.symbol, trades: missionTrades, feedItems, token: entry.token, watchCreators: config.watchCreators ?? [] });
+      }
+      if (!gbPattern && !crewSingleBuyer) {
         rejected.push(`${entry.symbol ?? key}: ${gbReject ?? `only ${buyers.size} distinct buyers (min ${config.minDistinctBuyers ?? 2})`}`);
         continue;
       }
@@ -304,7 +328,7 @@ async function main() {
       }
     }
     let holderShareBps = null;
-    if (!gbPattern) {
+    if (!gbPattern && !crewSingleBuyer) {
       holderShareBps = maxHolderShareBps({ trades: missionTrades });
       if (holderShareBps === null) {
         rejected.push(`${entry.symbol ?? key}: holder check failed, no buy trades found`);
@@ -352,7 +376,7 @@ async function main() {
     // creations. missionTrades is always fetched by this point (buyers
     // fallback or holder check above), so the trader list is available.
     const crew = isCrewToken({ symbol: entry.symbol, trades: missionTrades, feedItems, token: entry.token, watchCreators: config.watchCreators ?? [] });
-    candidates.push({ ...entry, buyers: buyers.size, holderShareBps, gbPattern, crew });
+    candidates.push({ ...entry, buyers: buyers.size, holderShareBps, gbPattern, crewSingleBuyer, crew });
   }
   const checked = [];
   const maxBuys = config.maxBuysPerDayUtc ?? null;
@@ -417,7 +441,7 @@ async function main() {
     }
     const est = estimateSniperPoints(config.buyEth ?? '0.01');
     // eslint-disable-next-line no-console
-    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
+    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
     // Rotation: this candidate's buy goes to the next funded wallet in
     // turn (anchor advances only on a successful live buy).
     const buyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
@@ -427,19 +451,22 @@ async function main() {
       continue;
     }
     const { slot: buySlot, signer: buySigner } = walletFor(buyIndex);
+    // Anti-sybil: each buy picks its own size in [buyEthMin, buyEthMax]
+    // (0.04-0.06 ETH, avg 0.05) instead of the identical 0.05 every time.
+    const buyWeiForThis = randomBuyWei({ config });
     if (!live) {
       // eslint-disable-next-line no-console
-      console.log(`  [dry-run] would buy ${ethers.formatEther(buyWei)} ETH with wallet #${buyIndex}.`);
+      console.log(`  [dry-run] would buy ${ethers.formatEther(buyWeiForThis)} ETH with wallet #${buyIndex}.`);
       continue;
     }
     const balance = await withRetry(() => provider.getBalance(buySlot.address));
-    if (balance < buyWei + reserveWei) {
+    if (balance < buyWeiForThis + reserveWei) {
       // eslint-disable-next-line no-console
-      console.log(`  skip: wallet #${buyIndex} insufficient balance (${ethers.formatEther(balance)} ETH, need ${ethers.formatEther(buyWei)} + ${ethers.formatEther(reserveWei)} reserve).`);
+      console.log(`  skip: wallet #${buyIndex} insufficient balance (${ethers.formatEther(balance)} ETH, need ${ethers.formatEther(buyWeiForThis)} + ${ethers.formatEther(reserveWei)} reserve).`);
       continue;
     }
-    const quote = await withRetry(() => quoteBuy(provider, c.token, buyWei));
-    const request = buildBuyRequest({ token: c.token, minTokensOut: computeMinOut(quote.tokensOut, config.slippageBps ?? 100), valueWei: buyWei });
+    const quote = await withRetry(() => quoteBuy(provider, c.token, buyWeiForThis));
+    const request = buildBuyRequest({ token: c.token, minTokensOut: computeMinOut(quote.tokensOut, config.slippageBps ?? 100), valueWei: buyWeiForThis });
     const tokenBalBefore = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
     const tx = await broadcast(request, { confirm: true, signer: buySigner, gasLimit: LIFTOFF_GAS_LIMIT });
     const receipt = await tx.wait(1);
@@ -452,7 +479,7 @@ async function main() {
       walletIndex: buyIndex,
       boughtAtMs: nowMs,
       buyTx: tx.hash,
-      buyEthWei: buyWei.toString(),
+      buyEthWei: buyWeiForThis.toString(),
       buyTokensWei: (tokenBalAfter - tokenBalBefore).toString(),
       buyGasWei: gasWei.toString(),
       graduatedAtMs: null,
@@ -464,7 +491,7 @@ async function main() {
     state.lastSniperWalletIndex = buyIndex;
     boughtTokens.add(c.token.toLowerCase());
     // eslint-disable-next-line no-console
-    console.log(`  BOUGHT ${ethers.formatEther(buyWei)} ETH of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
+    console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
     await sleep(200);
   }
 
