@@ -843,6 +843,7 @@ const SNIPER_CONFIG = {
   minDistinctBuyers: 2,
   sniperWallet: 1,
   slippageBps: 100,
+  exitSlippageBps: 200,
   gasReserveEth: '0.002',
 };
 const SNIPER_NOW = Date.UTC(2026, 10, 11, 10, 0, 0); // 10:00:00 UTC
@@ -870,6 +871,12 @@ test('sniper: config validation rejects missing/out-of-range values, never defau
   assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxProgressBps: 10001 }).some((e) => /maxProgressBps/.test(e)));
   assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, sniperWallet: 21 }).some((e) => /sniperWallet/.test(e)));
   assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, slippageBps: 5 }).some((e) => /slippageBps/.test(e)));
+  // Exit slippage is optional (defaults to 200 in the runner) but must be
+  // in range when present.
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, exitSlippageBps: 5 }).some((e) => /exitSlippageBps/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, exitSlippageBps: 5001 }).some((e) => /exitSlippageBps/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, exitSlippageBps: '200' }).some((e) => /exitSlippageBps/.test(e)));
+  assert.deepEqual(validateSniperConfig({ ...SNIPER_CONFIG, exitSlippageBps: undefined }), []);
   assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: 0 }).some((e) => /maxBuysPerDayUtc/.test(e)));
   assert.ok(validateSniperConfig(null).length > 0);
 });

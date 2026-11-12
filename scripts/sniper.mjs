@@ -171,11 +171,14 @@ async function main() {
   if (args.command !== 'scan') throw new Error(`Unknown command: ${args.command} (use scan|points)`);
 
   // Run lock (user, 2026-11-11: scans every 1 min — never let two scans
-  // overlap and double-buy). A lock younger than 90s skips this scan; a
-  // stale lock is ignored so a crashed scan cannot block later scans.
-  // Released on process exit (normal or error); SIGKILL is covered by TTL.
+  // overlap and double-buy). A lock younger than the TTL skips this
+  // scan; a stale lock is ignored so a crashed scan cannot block later
+  // scans. Released on process exit (normal or error); SIGKILL is
+  // covered by TTL. TTL 300s (user, 2026-11-12: "atur aja") — scans run
+  // 51-426s, longer than the old 90s TTL, so a long scan's lock could
+  // expire mid-run and a second scan could start and double-buy.
   const lockPath = join(root, 'state', 'sniper.lock');
-  const lockTtlMs = 90000;
+  const lockTtlMs = 300000;
   try {
     if (Date.now() - statSync(lockPath).mtimeMs < lockTtlMs) {
       // eslint-disable-next-line no-console
@@ -617,7 +620,12 @@ async function main() {
           // defensive pattern the GB runner uses for router sells.
           await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.launchpad, amountIn, live);
           const quote = await withRetry(() => quoteSell(provider, pos.token, amountIn));
-          const minOut = computeMinOut(quote.nativeOut, config.slippageBps ?? 100);
+          // Exit slippage (user, 2026-11-12: "atur aja") — exits tolerate
+          // 2% (7 reverts at 1% on fast moves); buys stay at 1%.
+          // Tolerance is a cap, not a fee: it only bites when the price
+          // moved between quote and execution, exactly when the trade
+          // would otherwise revert.
+          const minOut = computeMinOut(quote.nativeOut, config.exitSlippageBps ?? 200);
           const tx = await broadcast(buildSellRequest({ token: pos.token, tokensIn: amountIn, minNativeOut: minOut }), { confirm: true, signer: posSigner });
           receipt = await tx.wait(1);
           if (receipt.status !== 1) throw new Error(`${action.type} sell reverted: ${tx.hash}`);
@@ -631,7 +639,7 @@ async function main() {
           // Router sell (graduated): fraction of the current balance.
           await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
           const { amountOut } = await withRetry(() => quoteSellFromReserves(provider, pos.token, amountIn));
-          const minOut = (amountOut * BigInt(10000 - (config.slippageBps ?? 100))) / 10000n;
+          const minOut = (amountOut * BigInt(10000 - (config.exitSlippageBps ?? 200))) / 10000n;
           const deadline = Math.floor(Date.now() / 1000) + 1200;
           const tx = await broadcast(
             buildRouterSellRequest({ token: pos.token, amountIn, minOut, to: posWallet.address, deadline }),

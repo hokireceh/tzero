@@ -202,6 +202,9 @@ export function validateSniperConfig(config) {
   if (typeof config.slippageBps !== 'number' || config.slippageBps < SLIPPAGE_BPS_MIN || config.slippageBps > SLIPPAGE_BPS_MAX) {
     errors.push(`slippageBps must be between ${SLIPPAGE_BPS_MIN} and ${SLIPPAGE_BPS_MAX}`);
   }
+  if (config.exitSlippageBps !== undefined && (typeof config.exitSlippageBps !== 'number' || config.exitSlippageBps < SLIPPAGE_BPS_MIN || config.exitSlippageBps > SLIPPAGE_BPS_MAX)) {
+    errors.push(`exitSlippageBps must be between ${SLIPPAGE_BPS_MIN} and ${SLIPPAGE_BPS_MAX}`);
+  }
   if (typeof config.gasReserveEth !== 'number' && typeof config.gasReserveEth !== 'string') {
     errors.push('gasReserveEth must be an ETH amount >= 0');
   } else {
