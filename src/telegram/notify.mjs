@@ -45,6 +45,30 @@ export async function getMe(token) {
   return callApi(requireToken(token), 'getMe', {});
 }
 
+/** POST /bot<token>/editMessageText — edit a message the bot previously sent.
+ * Same rules as sendMessage: `text` 1-4096 chars, escaped by the caller,
+ * parse_mode 'HTML' + disabled link previews. A no-change edit raises
+ * "message is not modified" — callers treat that as success. */
+export async function editMessageText({ token, chatId, messageId, text } = {}) {
+  const chat = chatId ?? process.env.TELEGRAM_CHAT_ID;
+  if (!chat) {
+    throw new Error('Missing Telegram chat id: set TELEGRAM_CHAT_ID (from the user only)');
+  }
+  if (!Number.isInteger(messageId) || messageId < 1) {
+    throw new Error(`Invalid Telegram message_id to edit: ${messageId}`);
+  }
+  if (typeof text !== 'string' || text.length < 1 || text.length > 4096) {
+    throw new Error(`Telegram text must be 1-4096 characters, got ${text?.length ?? 0}`);
+  }
+  return callApi(requireToken(token), 'editMessageText', {
+    chat_id: chat,
+    message_id: messageId,
+    text,
+    parse_mode: 'HTML',
+    link_preview_options: { is_disabled: true },
+  });
+}
+
 /** POST /bot<token>/sendMessage. `text` is required, 1-4096 chars.
  * parse_mode 'HTML' + disabled link previews (link_preview_options is the
  * modern field that replaced disable_web_page_preview, Bot API 7.0+). */

@@ -18,17 +18,17 @@ import { CONTRACTS, POLL_INTERVAL_S, RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
 import { pollOnce } from '../src/tzero/liftoff.mjs';
 import { getPointsStats } from '../src/tzero/points.mjs';
-import { sendMessage, escapeHtml } from '../src/telegram/notify.mjs';
+import { sendMessage, editMessageText, escapeHtml } from '../src/telegram/notify.mjs';
 
 export const STATE_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'state', 'monitor-state.json');
 export const DEFAULT_THRESHOLD = 95;
 
 export function loadState(path = STATE_PATH) {
-  if (!existsSync(path)) return { seenNear: {}, kingToken: null, kingSymbol: null, liftoffs: null, walletBalanceEth: null, totalPoints: null, lastRun: null };
+  if (!existsSync(path)) return { seenNear: {}, kingToken: null, kingSymbol: null, liftoffs: null, walletBalanceEth: null, totalPoints: null, lastRun: null, statusMessage: null };
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch {
-    return { seenNear: {}, kingToken: null, kingSymbol: null, liftoffs: null, walletBalanceEth: null, totalPoints: null, lastRun: null };
+    return { seenNear: {}, kingToken: null, kingSymbol: null, liftoffs: null, walletBalanceEth: null, totalPoints: null, lastRun: null, statusMessage: null };
   }
 }
 
@@ -71,9 +71,46 @@ export function formatEvent(event) {
       return `🚀 <b>Liftoffs</b>: ${event.from} → ${event.to}`;
     case 'points-snapshot':
       return `⭐ <b>Points</b>: ${event.totalPoints} total (${event.wallets} wallets, ${event.eligibleWallets} eligible)`;
+    case 'wallet-balance-changed':
+      return `💰 <b>Wallet #1 balance</b>: ${event.from} → <b>${event.to}</b> ETH`;
     default:
       return esc(JSON.stringify(event));
   }
+}
+
+/** ONE status card per chat: send once, then editMessageText on every run
+ * (user, 2026-11-12: no new-message spam). Falls back to a fresh send when
+ * the old card is gone (deleted, or too old to edit). Never fatal. */
+export async function upsertStatusCard(env, state, events, walletBalanceEth) {
+  const creds = { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID };
+  const lines = ['🛰 <b>Tzero monitor</b>'];
+  if (events.length > 0) {
+    lines.push('<b>Baru:</b>');
+    for (const event of events) lines.push(`• ${formatEvent(event)}`);
+  }
+  const king = state.kingSymbol ? `$${escapeHtml(state.kingSymbol)}` : 'none';
+  lines.push(`👑 King: ${king}`);
+  lines.push(`🚀 Liftoffs: ${state.liftoffs ?? '—'}`);
+  if (walletBalanceEth != null) lines.push(`💰 Wallet #1: <b>${walletBalanceEth}</b> test ETH`);
+  const updated = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  lines.push(`<i>updated ${updated}</i>`);
+  const text = lines.join('\n');
+
+  const saved = state.statusMessage;
+  if (saved?.messageId) {
+    try {
+      await editMessageText({ ...creds, messageId: saved.messageId, text });
+      return;
+    } catch (err) {
+      if (/message is not modified/i.test(err.message)) return;
+      // eslint-disable-next-line no-console
+      console.log(`  [telegram] edit failed (${err.message}) — sending a new card.`);
+    }
+  }
+  const sent = await sendMessage({ ...creds, text });
+  state.statusMessage = { chatId: String(creds.chatId), messageId: sent.message_id };
+  // eslint-disable-next-line no-console
+  console.log(`  [telegram] status card sent (message_id ${sent.message_id}).`);
 }
 
 export async function runMonitor({ thresholdPercent = DEFAULT_THRESHOLD, statePath = STATE_PATH } = {}) {
@@ -116,22 +153,20 @@ export async function runMonitor({ thresholdPercent = DEFAULT_THRESHOLD, statePa
       lastProgressPercent: mission.progressPercent,
     };
   }
-  saveState(next, statePath);
-
-  // Optional Telegram delivery (only when credentials are configured).
-  if (events.length > 0 && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
-    for (const event of events) {
-      try {
-        await sendMessage({
-          token: env.TELEGRAM_BOT_TOKEN,
-          chatId: env.TELEGRAM_CHAT_ID,
-          text: `Tzero monitor: ${formatEvent(event)}`,
-        });
-      } catch {
-        // Alert delivery must never fail the monitor run.
-      }
+  // Optional Telegram delivery — ONE live status card, edited in place
+  // (user, 2026-11-12: "pakai place to edit, jangan spam pesan baru").
+  // Discrete trade alerts live in the sniper; the monitor only maintains
+  // this single card. Best effort, never fatal.
+  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
+    try {
+      await upsertStatusCard(env, next, events, walletBalanceEth);
+    } catch (err) {
+      // Card delivery must never fail the monitor run.
+      // eslint-disable-next-line no-console
+      console.log(`  [telegram] status card failed: ${err.message}`);
     }
   }
+  saveState(next, statePath);
 
   return {
     events,
