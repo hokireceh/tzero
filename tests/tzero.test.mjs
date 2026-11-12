@@ -1059,10 +1059,10 @@ function mmTrades(n, startAgoMin = 5) {
   return Array.from({ length: n }, (_, i) => ({ timestamp: Math.floor((MM_NOW - (startAgoMin + i) * 60000) / 1000), side: 'buy' }));
 }
 
-function mmCandles({ high, low, close }) {
+function mmCandles({ high, low, close, open = 100 }) {
   return [
     { time: 1, open: 100, high, low, close: 100 },
-    { time: 2, open: 100, high, low, close },
+    { time: 2, open, high, low, close },
   ];
 }
 
@@ -1079,7 +1079,23 @@ test('mm: tradesLastHour counts only the last 60 minutes', () => {
 
 test('mm: candleRange reads 1h high/low/last close, null on empty', () => {
   assert.equal(candleRange([]), null);
-  assert.deepEqual(candleRange(mmCandles({ high: 110, low: 90, close: 99 })), { high: 110, low: 90, lastClose: 99, count: 2 });
+  assert.deepEqual(candleRange(mmCandles({ high: 110, low: 90, close: 99 })), { high: 110, low: 90, lastClose: 99, lastOpen: 100, count: 2 });
+});
+
+test('mm: genuine-buying rule — dip alone is not a buy, stale rally is not a sell', () => {
+  const base = { nowMs: MM_NOW, config: { ...MM_DEFAULTS } };
+  // Collapsed graduated token: dip 95.7% but last close AT the low
+  // (rally 0%) — dead, not a bargain. Was would-buy under the old rule.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 4.3, close: 4.3 }), trades: mmTrades(9) }).signal, 'hold');
+  // Dip + recovery: 10% below high AND 16.5% above low AND current candle
+  // green (opened 85, closed 99) — buyers stepping in.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 85, close: 99, open: 85 }), trades: mmTrades(6) }).signal, 'would-buy');
+  // Dip without recovery: 17.3% below high but only 1.1% above low — still dead.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 91 }), trades: mmTrades(6) }).signal, 'hold');
+  // Stale rally: 300% above low but 60% below high — already dumped back.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 10, close: 40 }), trades: mmTrades(6) }).signal, 'hold');
+  // Rally intact: 10% above low AND 1% below high — would-sell (unchanged).
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 90, close: 99 }), trades: mmTrades(6) }).signal, 'would-sell');
 });
 
 test('mm: signal rules in order — stopped, paused, dip, rally, hold', () => {
@@ -1091,8 +1107,9 @@ test('mm: signal rules in order — stopped, paused, dip, rally, hold', () => {
   assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: oldTrades }).signal, 'stopped');
   // 4 trades/h -> paused (below the 5-trade minimum).
   assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: mmTrades(4) }).signal, 'paused');
-  // Dip: close 99 vs high 110 = 10% below -> would-buy.
-  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99 }), trades: mmTrades(6) }).signal, 'would-buy');
+  // Dip: close 99 vs high 110 = 10% below, 10% above low 90, current
+  // candle green (opened 90, closed 99) -> would-buy.
+  assert.equal(signalFor({ ...base, candles: mmCandles({ high: 110, low: 90, close: 99, open: 90 }), trades: mmTrades(6) }).signal, 'would-buy');
   // Rally: close 99 vs low 90 = 10% above -> would-sell.
   assert.equal(signalFor({ ...base, candles: mmCandles({ high: 100, low: 90, close: 99 }), trades: mmTrades(6) }).signal, 'would-sell');
   // Flat: dip 1%, rally 1% -> hold.

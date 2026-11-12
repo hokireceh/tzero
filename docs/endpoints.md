@@ -1113,6 +1113,22 @@ Saat dicek 2026-11-11 ~17:45 WIB, endpoint mengembalikan
   **paused** — ChiCat 1 trade/jam, ChiDog 4/jam, MoonPanda 2/jam
   (konsisten dengan cek volume 17:36 WIB: 2/4/2 per jam). Live MM trading
   BELUM dibangun — butuh persetujuan user dulu.
+- **MM genuine-buying rule (2026-11-12, user delegasi "sesuai sarannya
+  aja"):** dip saja BUKAN buy. Setiap token graduated duduk ~96% di bawah
+  high-nya (high 1 jam = harga puncak graduation — kurva bonding identik
+  untuk semua token, jadi harga puncaknya pun identik; candle awal TFROG
+  dan ANT bahkan persis sama) dengan last close TEPAT di low (rally 0%)
+  dan tidak ada buyer sama sekali — sinyal would-buy lama bunyi terus
+  untuk token mati. Aturan baru (`recoveryPct: 10`, `nearHighPct: 10`,
+  candle hijau): would-buy butuh dip ≥10% DAN pulih ≥10% dari low DAN
+  candle 1 jam terakhir hijau (close > open — buyer aktif SEKARANG, bukan
+  jam lalu); would-sell butuh rally ≥10% DAN last close masih ≤10% dari
+  high (rally masih utuh, bukan yang sudah ambruk balik). Verifikasi live
+  2026-11-12 ~09:1x WIB: TFROG/ANT yang tadinya would-buy jadi **hold**
+  (dip 95,7%/95,9%, recovery 0%, candle tidak hijau); CHIRAB juga hold
+  (recovery 144,7% dari low lama tapi candle tidak hijau — rally basi);
+  CHIOWL would-sell asli (rally 301%, dip 0% — di high). `npm test`
+  114/114 (1 tes baru). MM tetap READ-ONLY — tidak ada transaksi.
 - **File baru:** `src/tzero/sniper.mjs`, `src/tzero/mm.mjs`,
   `scripts/sniper.mjs` (`scan [--live]`, `points`),
   `scripts/mm.mjs` (`watch`), `config/sniper.json` (v2 2026-11-11 23:25 WIB:

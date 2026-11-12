@@ -5,11 +5,13 @@
 // Each run, per own GB token (watchlist from state/gb.json, all missions
 // incl. done ones): fetch GET /api/missions/{token}/trades (trades in the
 // last 1h) and GET /api/missions/{token}/candles (1h) for the 1h high/low,
-// then log the signal: "dip >=10% below 1h high" (would-buy),
-// "rally >=10% above 1h low" (would-sell), "volume <5 trades/h — MM
-// paused", "no trades for 2h — MM stopped for this token". Signals are
-// recorded in state/mm.json. Live MM trading is NOT implemented — it
-// needs the user's approval first.
+// then log the signal. A dip alone is NOT a buy: would-buy needs a dip
+// >=10% below the 1h high PLUS a recovery >=10% above the 1h low
+// (buyers lifting the price off the low); would-sell needs a rally >=10%
+// above the 1h low PLUS the last close still within 10% of the 1h high
+// (rally intact). "volume <5 trades/h — MM paused", "no trades for 2h —
+// MM stopped for this token". Signals are recorded in state/mm.json.
+// Live MM trading is NOT implemented — it needs the user's approval first.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
