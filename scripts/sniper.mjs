@@ -45,7 +45,7 @@ import {
   buildSellRequest,
 } from '../src/tzero/writes.mjs';
 import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
-import { sendMessage } from '../src/telegram/notify.mjs';
+import { sendMessage, escapeHtml } from '../src/telegram/notify.mjs';
 import {
   buyWeiOf,
   buyWeiRange,
@@ -525,7 +525,7 @@ async function main() {
     boughtTokens.add(c.token.toLowerCase());
     // eslint-disable-next-line no-console
     console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}] of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
-    await notifyTelegram(env, `Tzero sniper: BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH of $${c.symbol ?? '?'} (wallet #${buyIndex}, tx ${tx.hash})`);
+    await notifyTelegram(env, `🟢 <b>BOUGHT</b> ${ethers.formatEther(buyWeiForThis)} ETH [${escapeHtml(buyTier)}] of $${escapeHtml(c.symbol ?? '?')} (wallet #${buyIndex})\ntx <code>${tx.hash}</code>`);
     await sleep(200);
   }
 
@@ -716,7 +716,7 @@ async function main() {
           if (pos.soldBps >= 10000) pos.status = 'closed';
           // eslint-disable-next-line no-console
           console.log(`    ${action.type} sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
-          await notifyTelegram(env, `Tzero sniper: $${pos.symbol ?? pos.token} ${action.type} sold for ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — position CLOSED' : ''}, tx ${tx.hash})`);
+          await notifyTelegram(env, `🔴 <b>$${escapeHtml(pos.symbol ?? pos.token)}</b> ${action.type} → sold for ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — <b>position CLOSED</b>' : ''})\ntx <code>${tx.hash}</code>`);
         } else {
           // Router sell (graduated): fraction of the current balance.
           await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
@@ -735,7 +735,7 @@ async function main() {
           if (pos.soldBps >= 10000) pos.status = 'closed';
           // eslint-disable-next-line no-console
           console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
-          await notifyTelegram(env, `Tzero sniper: $${pos.symbol ?? pos.token} sold via router for ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — position CLOSED' : ''}, tx ${tx.hash})`);
+          await notifyTelegram(env, `🔴 <b>$${escapeHtml(pos.symbol ?? pos.token)}</b> sold via router → ${ethers.formatEther(nativeOutWei)} ETH (${pos.soldBps / 100}% sold${pos.status === 'closed' ? ' — <b>position CLOSED</b>' : ''})\ntx <code>${tx.hash}</code>`);
         }
         await sleep(200);
       }

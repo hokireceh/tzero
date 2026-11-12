@@ -18,7 +18,7 @@ import { CONTRACTS, POLL_INTERVAL_S, RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
 import { pollOnce } from '../src/tzero/liftoff.mjs';
 import { getPointsStats } from '../src/tzero/points.mjs';
-import { sendMessage } from '../src/telegram/notify.mjs';
+import { sendMessage, escapeHtml } from '../src/telegram/notify.mjs';
 
 export const STATE_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'state', 'monitor-state.json');
 export const DEFAULT_THRESHOLD = 95;
@@ -58,18 +58,21 @@ export function diffEvents(prev, round, points) {
   return events;
 }
 
+/** HTML-formatted for Telegram parse_mode 'HTML' (Bot API 10.4). Dynamic
+ * text (symbol/name are user-generated on the launchpad) is escaped. */
 export function formatEvent(event) {
+  const esc = escapeHtml;
   switch (event.type) {
     case 'new-near-liftoff':
-      return `Near liftoff: $${event.symbol} (${event.name}) at ${event.progressPercent}% — ${event.token}`;
+      return `🗼 <b>Near liftoff</b>: $${esc(event.symbol)} (${esc(event.name)}) at <b>${event.progressPercent}%</b> — <code>${esc(event.token)}</code>`;
     case 'king-changed':
-      return `King of the pad changed: ${event.from ?? 'none'} -> $${event.to}`;
+      return `👑 <b>King of the pad</b>: $${esc(event.from ?? 'none')} → $${esc(event.to)}`;
     case 'liftoff-count-increased':
-      return `Liftoffs increased: ${event.from} -> ${event.to}`;
+      return `🚀 <b>Liftoffs</b>: ${event.from} → ${event.to}`;
     case 'points-snapshot':
-      return `Points season 0: ${event.totalPoints} total across ${event.wallets} wallets (${event.eligibleWallets} eligible)`;
+      return `⭐ <b>Points</b>: ${event.totalPoints} total (${event.wallets} wallets, ${event.eligibleWallets} eligible)`;
     default:
-      return JSON.stringify(event);
+      return esc(JSON.stringify(event));
   }
 }
 

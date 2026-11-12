@@ -1,7 +1,21 @@
-// Telegram Bot API client (docs: https://core.telegram.org/bots/api, Bot API 10.4).
-// Verified from official docs. Token + chat id come ONLY from the user
-// (environment variables). Never commit them, never log the token.
+// Telegram Bot API client. Verified against Bot API 10.4 (2026-11-09,
+// changelog core.telegram.org/bots/api-changelog). getMe + sendMessage are
+// long-stable methods. Alerts use parse_mode 'HTML' + link_preview_options
+// { is_disabled: true }; every caller MUST escape dynamic text with
+// escapeHtml() — token symbols/names are user-generated on the launchpad.
+// Token + chat id come ONLY from the user (environment variables). Never
+// commit them, never log the token.
 const TELEGRAM_API = 'https://api.telegram.org';
+
+/** Escape HTML-sensitive characters for parse_mode 'HTML' (pure). */
+export function escapeHtml(text) {
+  return String(text)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
 
 function requireToken(token) {
   const value = token ?? process.env.TELEGRAM_BOT_TOKEN;
@@ -31,7 +45,9 @@ export async function getMe(token) {
   return callApi(requireToken(token), 'getMe', {});
 }
 
-/** POST /bot<token>/sendMessage. `text` is required, 1-4096 chars. */
+/** POST /bot<token>/sendMessage. `text` is required, 1-4096 chars.
+ * parse_mode 'HTML' + disabled link previews (link_preview_options is the
+ * modern field that replaced disable_web_page_preview, Bot API 7.0+). */
 export async function sendMessage({ token, chatId, text, disableNotification = false } = {}) {
   const chat = chatId ?? process.env.TELEGRAM_CHAT_ID;
   if (!chat) {
@@ -43,6 +59,8 @@ export async function sendMessage({ token, chatId, text, disableNotification = f
   return callApi(requireToken(token), 'sendMessage', {
     chat_id: chat,
     text,
+    parse_mode: 'HTML',
+    link_preview_options: { is_disabled: true },
     disable_notification: disableNotification,
   });
 }
