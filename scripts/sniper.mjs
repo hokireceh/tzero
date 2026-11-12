@@ -48,6 +48,7 @@ import {
   buyWeiOf,
   buyWeiRange,
   opportunityBuyWei,
+  progressBpsAtBuy,
   dailyLossLimitReached,
   distinctBuyers,
   distinctTraders,
@@ -483,6 +484,10 @@ async function main() {
       buyEthWei: buyWeiForThis.toString(),
       buyTokensWei: (tokenBalAfter - tokenBalBefore).toString(),
       buyGasWei: gasWei.toString(),
+      // Progress-exit baseline (user, 2026-11-12: the exit fires only
+      // on OUTSIDE progress after our buy — our own buy pushing
+      // progress to 75% is not a profit, it is an auto fee loss).
+      progressBpsAtBuy: progressBpsAtBuy({ preBuyProgressBps: c.progressBps, buyTokensWei: tokenBalAfter - tokenBalBefore }),
       graduatedAtMs: null,
       soldBps: 0,
       status: 'open',
@@ -551,6 +556,16 @@ async function main() {
           console.log(`  $${pos.symbol ?? pos.token}: trade lookup failed (${err.message}) — no-trade/anomaly exits skipped this scan.`);
         }
       }
+      // Progress-exit baseline (user, 2026-11-12: the exit fires only
+      // on OUTSIDE progress after our buy). Positions bought before
+      // this rule have no baseline: record the current progress as the
+      // baseline on first evaluation, so the exit unblocks once outside
+      // buying adds progressExitMinOutsideBps after that.
+      if (pos.progressBpsAtBuy === undefined) {
+        pos.progressBpsAtBuy = Number(progressBps);
+        // eslint-disable-next-line no-console
+        console.log(`  $${pos.symbol ?? pos.token}: progress-exit baseline set to ${Number(progressBps)} bps (bought before the outside-progress rule).`);
+      }
       const actions = exitActionsFor(
         { ...pos, graduatedAtMs: pos.graduatedAtMs ?? (graduated ? nowMs : null) },
         nowMs,
@@ -559,6 +574,7 @@ async function main() {
           currentValueWei,
           progressBps: Number(progressBps),
           progressExitBps: config.progressExitBps ?? 7500,
+          progressExitMinOutsideBps: config.progressExitMinOutsideBps ?? 500,
           takeProfitBps: config.takeProfitBps ?? 5000,
           takeProfitFractionBps: config.takeProfitFractionBps ?? 5000,
           stopLossBps: config.stopLossBps ?? 3000,

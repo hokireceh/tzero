@@ -142,6 +142,9 @@ export function validateSniperConfig(config) {
   if (config.maxBuysPerDayUtc !== null && config.maxBuysPerDayUtc !== undefined && (typeof config.maxBuysPerDayUtc !== 'number' || !Number.isInteger(config.maxBuysPerDayUtc) || config.maxBuysPerDayUtc < 1)) {
     errors.push('maxBuysPerDayUtc must be an integer >= 1, or null for no daily cap');
   }
+  if (config.progressExitMinOutsideBps !== undefined && (typeof config.progressExitMinOutsideBps !== 'number' || !Number.isInteger(config.progressExitMinOutsideBps) || config.progressExitMinOutsideBps < 0 || config.progressExitMinOutsideBps > 10000)) {
+    errors.push('progressExitMinOutsideBps must be an integer between 0 and 10000 (bps of outside progress after our buy before the progress exit fires; default 500)');
+  }
   if (typeof config.maxProgressBps !== 'number' || !Number.isInteger(config.maxProgressBps) || config.maxProgressBps <= 0 || config.maxProgressBps > 10000) {
     errors.push('maxProgressBps must be an integer between 1 and 10000');
   }
@@ -255,6 +258,24 @@ export function opportunityBuyWei({ config, candidate }) {
     return { wei: ethers.parseEther(String(config?.buySizeCrewEth ?? '0.075')), tier: 'crew' };
   }
   return { wei: range.minWei, tier: 'standard' };
+}
+
+/**
+ * Progress (bps) right after our own buy completed, for the progress
+ * exit's outside-progress gate (user, 2026-11-12: OR9733218 was bought
+ * 0.075 ETH and auto-sold 18s later at -0.00149 ETH — our own buy had
+ * pushed progress to 75% by itself, so the exit fired on our own push
+ * with zero outside buying to capture; a buy-then-sell round trip on
+ * the same curve loses ~2% in fees by construction).
+ * post-buy progress = pre-buy on-chain progress + the bps our bought
+ * tokens add (tokens / curve supply). Tokens are 18 decimals; the
+ * curve supply is 793.1M tokens (on-chain CURVE_SUPPLY, mirrored as
+ * GB_CURVE_SUPPLY in gb.mjs).
+ */
+export const CURVE_SUPPLY_TOKENS = 793_100_000n;
+export function progressBpsAtBuy({ preBuyProgressBps, buyTokensWei }) {
+  const contributionBps = (BigInt(buyTokensWei ?? 0n) * 10000n) / (CURVE_SUPPLY_TOKENS * 10n ** 18n);
+  return Number(preBuyProgressBps ?? 0) + Number(contributionBps);
 }
 
 /**
@@ -652,6 +673,15 @@ export function selectCandidates({ seen, progressByToken, buyersByToken, nowMs, 
  * Progress exit (user, 2026-11-11 — sniper v2): sell 100% on the curve
  * once progress reaches opts.progressExitBps (default 7500 = 75%).
  * `opts.progressBps` carries the current on-chain progress.
+ * OUTSIDE-PROGRESS GATE (user, 2026-11-12 — OR9733218 auto-loss):
+ * the exit fires only when progress has risen by at least
+ * opts.progressExitMinOutsideBps (default 500 = 5 points) SINCE our
+ * buy completed (position.progressBpsAtBuy, recorded by the runner).
+ * Our own buy pushing progress to 75% is not a profit — there is no
+ * outside buying to capture yet, so the position holds instead of
+ * auto-selling at a fee loss. A position with no baseline (bought
+ * before this rule) never fires the progress exit; the runner backfills
+ * its baseline on first evaluation.
  * Profit-first (user, 2026-11-11 21:45 WIB): take-profit sells
  * takeProfitFractionBps of the remainder once value is +takeProfitBps
  * above buy cost (gated on soldBps === 0, so it never re-fires on the
@@ -720,10 +750,15 @@ export function exitActionsFor(position, nowMs, graduated, opts = {}) {
       return [{ type: 'anomaly-sell-curve', fractionBps: 10000, reason: `anomaly: a significant holder already sold ${worstSellFracBps / 100}% of their buys (max ${maxSellFracBps / 100}%) — selling 100% back on the curve immediately` }];
     }
     // exit at 75-80%): sell 100% of the remainder on the curve once
-    // progress reaches progressExitBps. Fires regardless of soldBps
-    // (it sells whatever is left after an earlier take-profit).
-    if (progressBps !== null && progressBps >= progressExitBps) {
-      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= exit ${progressExitBps} bps — selling 100% back on the curve` }];
+    // progress reaches progressExitBps AND outside buying since our
+    // buy added at least progressExitMinOutsideBps. Fires regardless
+    // of soldBps (it sells whatever is left after an earlier
+    // take-profit). If the gate fails, fall through to the TP/SL
+    // checks — a stalled position is handled by the no-trade exit.
+    const progressExitMinOutsideBps = opts.progressExitMinOutsideBps ?? 500;
+    const atBuyBps = position.progressBpsAtBuy ?? null;
+    if (progressBps !== null && progressBps >= progressExitBps && atBuyBps !== null && progressBps - atBuyBps >= progressExitMinOutsideBps) {
+      return [{ type: 'progress-exit-curve', fractionBps: 10000, reason: `progress ${progressBps} bps >= exit ${progressExitBps} bps (+${progressBps - atBuyBps} bps outside buying since our buy) — selling 100% back on the curve` }];
     }
     if (currentValueWei !== null) {
       if (stopLossHit) {
