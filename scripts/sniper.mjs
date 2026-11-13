@@ -19,7 +19,7 @@
 // any remainder at graduation+6h. The 60-min fuel hold never gates selling.
 // Private keys are never printed.
 import { ethers } from 'ethers';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RPC_URL, CONTRACTS } from '../src/tzero/config.mjs';
@@ -114,7 +114,11 @@ function loadJson(path, fallback) {
 
 function saveJson(path, obj) {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(obj, null, 2)}\n`);
+  // Atomic write (temp + rename): a scan killed mid-save can never leave
+  // a torn state file behind.
+  const tmp = `${path}.tmp.${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`);
+  renameSync(tmp, path);
 }
 
 function parseArgs(argv) {
@@ -213,6 +217,16 @@ async function main() {
   } catch { /* no lock file — proceed */ }
   mkdirSync(join(root, 'state'), { recursive: true });
   writeFileSync(lockPath, JSON.stringify({ pid: process.pid, atMs: Date.now() }));
+  // Lock heartbeat (2026-11-13: a scan ran >300s, its lock went stale by
+  // mtime, a second scan started and its end-of-scan save clobbered the
+  // first scan's $KOMODO position — lost update, position orphaned).
+  // Refresh the lock every 60s so it never looks stale while this scan
+  // is alive; unref() so the timer never keeps the process alive after
+  // main() ends. A SIGKILL still leaves a stale lock, recovered by TTL.
+  const lockHeartbeat = setInterval(() => {
+    try { writeFileSync(lockPath, JSON.stringify({ pid: process.pid, atMs: Date.now() })); } catch { /* lock gone — scan is ending */ }
+  }, 60000);
+  lockHeartbeat.unref();
   process.on('exit', () => { try { unlinkSync(lockPath); } catch { /* already gone */ } });
 
   const errors = validateSniperConfig(config);
