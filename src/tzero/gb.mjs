@@ -231,14 +231,26 @@ export function outsideMomentum({ trades, fleetAddresses, windowStartMs, nowMs, 
   return { ok: true, reason: 'strong outside momentum', ...result };
 }
 
-/** Next creator: round-robin over funded wallet indices after the last one.
- * `busyIndices` (wallets committed to another active mission) are skipped. */
-export function nextCreatorIndex({ lastCreatorIndex, fundedIndices, busyIndices = new Set() }) {
+/** Count past creator turns per wallet from mission state (all statuses). */
+export function countCreatorTurns(missions) {
+  const turns = new Map();
+  for (const m of missions ?? []) {
+    if (Number.isInteger(m.creatorIndex)) turns.set(m.creatorIndex, (turns.get(m.creatorIndex) ?? 0) + 1);
+  }
+  return turns;
+}
+
+/** Next creator: fewest creator turns first (user, 2026-11-14: every
+ * wallet gets its creator share — no wallet creates twice before all 20
+ * have created once). `creatorTurns` is the count per wallet from
+ * countCreatorTurns(state missions); `busyIndices` (wallets committed to
+ * another active mission) are skipped. Ties break to the lowest index. */
+export function nextCreatorIndex({ fundedIndices, busyIndices = new Set(), creatorTurns = new Map() }) {
+  const turns = (i) => (creatorTurns instanceof Map ? (creatorTurns.get(i) ?? 0) : (creatorTurns[i] ?? 0));
   const sorted = [...fundedIndices].sort((a, b) => a - b).filter((i) => !busyIndices.has(i));
   if (sorted.length === 0) return null;
-  if (lastCreatorIndex === null || lastCreatorIndex === undefined) return sorted[0];
-  const after = sorted.filter((i) => i > lastCreatorIndex);
-  return after.length > 0 ? after[0] : sorted[0];
+  sorted.sort((a, b) => turns(a) - turns(b) || a - b);
+  return sorted[0];
 }
 
 /**

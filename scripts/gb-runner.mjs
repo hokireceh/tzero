@@ -22,6 +22,7 @@ import {
   busyWalletIndices,
   canBack,
   computeSchedule,
+  countCreatorTurns,
   dailyUsageFor,
   dueActions,
   estimatePoints,
@@ -154,12 +155,13 @@ async function main() {
   if (args.command === 'start') {
     if (!args.name || !args.symbol) throw new Error('start needs --name and --symbol (token name/symbol are the user’s call).');
     if (!args.uri) throw new Error('start needs --uri https://... (token metadata URI — upload the image first, then pass its URL).');
-    // Creator: round-robin, skipping wallets committed to another active
+    // Creator: fewest creator turns first (user, 2026-11-14: every wallet
+    // gets its creator share), skipping wallets committed to another active
     // mission (parallel missions never share a wallet).
     const busy = busyWalletIndices(state.missions ?? []);
     const creatorIndex = args.creator
       ? Number(args.creator)
-      : nextCreatorIndex({ lastCreatorIndex: state.lastCreatorIndex, fundedIndices, busyIndices: busy });
+      : nextCreatorIndex({ fundedIndices, busyIndices: busy, creatorTurns: countCreatorTurns(state.missions ?? []) });
     if (!creatorIndex || !slotByIndex.has(creatorIndex)) {
       throw new Error(`No funded creator wallet available (funded now: ${fundedIndices.join(', ') || 'none'}). Fund wallets first.`);
     }

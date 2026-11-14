@@ -24,6 +24,7 @@ import {
   busyWalletIndices,
   canBack,
   computeSchedule,
+  countCreatorTurns,
   dailyUsageFor,
   dueActions,
   estimatePoints,
@@ -568,12 +569,29 @@ test('gb: backer selection rotates round-robin across all funded wallets', () =>
   assert.deepEqual(seen, all20);
 });
 
-test('gb: creator rotates round-robin over funded wallets', () => {
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [1, 2, 3] }), 1);
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: 1, fundedIndices: [1, 2, 3] }), 2);
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: 3, fundedIndices: [1, 2, 3] }), 1);
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: 2, fundedIndices: [1, 2, 3] }), 3);
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [] }), null);
+// Creator fairness (user 2026-11-14: every wallet gets its creator share —
+// fewest turns first, so no wallet creates twice before all 20 have
+// created once). The old plain round-robin skipped busy wallets without
+// catch-up, leaving #5/#14/#19 at 0 turns after 28 missions.
+test('gb: creator picks the funded wallet with fewest creator turns', () => {
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2, 3] }), 1);
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2, 3], creatorTurns: new Map([[1, 3], [2, 0], [3, 1]]) }), 2);
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2, 3], creatorTurns: new Map([[1, 2], [2, 2], [3, 2]]) }), 1);
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2, 3], creatorTurns: new Map([[1, 0], [2, 0], [3, 0]]), busyIndices: new Set([1]) }), 2);
+  assert.equal(nextCreatorIndex({ fundedIndices: [] }), null);
+});
+
+test('gb: countCreatorTurns counts past creators from mission state', () => {
+  const turns = countCreatorTurns([
+    gbMission({ creatorIndex: 1 }),
+    gbMission({ creatorIndex: 3 }),
+    gbMission({ creatorIndex: 1 }),
+    gbMission({ creatorIndex: undefined }),
+  ]);
+  assert.equal(turns.get(1), 2);
+  assert.equal(turns.get(3), 1);
+  assert.equal(turns.get(2) ?? 0, 0);
+  assert.equal(countCreatorTurns([]).size, 0);
 });
 
 // Parallel missions (user 2026-11-12: 3 at once, 6 wallets each — 6x3=18,
@@ -597,8 +615,8 @@ test('gb: parallel missions never double-book a wallet', () => {
   assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: funded, afterIndex: 5, busyIndices: new Set([6, 7, 8]) }), 1);
   assert.equal(selectBacker({ mission: m, dailyUsage: usage, buyWei: buy, config: GB_CONFIG, fundedIndices: [2], busyIndices: new Set([2]) }), null);
   // Creator picks skip busy wallets too.
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: 1, fundedIndices: [1, 2, 3], busyIndices: new Set([2]) }), 3);
-  assert.equal(nextCreatorIndex({ lastCreatorIndex: null, fundedIndices: [1, 2], busyIndices: new Set([1, 2]) }), null);
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2, 3], busyIndices: new Set([2]) }), 1);
+  assert.equal(nextCreatorIndex({ fundedIndices: [1, 2], busyIndices: new Set([1, 2]) }), null);
 });
 
 test('gb: shouldAutoStart allows up to maxConcurrentBacking parallel missions', () => {
