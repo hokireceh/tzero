@@ -272,48 +272,54 @@ function scheduleSellVerify(token, walletIndex, entry) {
 }
 
 async function sweepPreview() {
-  const me = ethers.getAddress(String(env.TZERO_WALLET_ADDRESS));
-  const res = await fetch(`https://testnet.tzer0.fun/api/points/${me.toLowerCase()}`);
-  const actions = (await res.json()).actions ?? [];
-  const seen = new Map();
-  for (const a of actions) if (a.token) seen.set(String(a.token).toLowerCase(), a.symbol ?? '?');
+  // Scan EVERY wallet slot (wallet #2 included): token discovery via
+  // /api/points/{address} (last ~20 actions each) + on-chain balance check,
+  // skipping open sniper positions (the exit logic owns those).
   const state = readState();
-  const sniperTokens = new Set((state.positions ?? []).map((p) => p.token.toLowerCase()));
-  const lines = [];
+  const lines = [], items = [];
   let total = 0n, n = 0;
-  for (const [t, sym] of seen.entries()) {
-    const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === t);
-    if (openPos) continue; // posisi sniper open — milik exit logic
-    let bal;
-    try { bal = await erc20(t, provider).balanceOf(me); } catch { continue; }
-    if (bal === 0n) continue;
+  for (const sl of listWalletSlots(env)) {
+    let actions = [];
     try {
-      const { quote } = await sellValueWei(t, bal);
-      lines.push(`• $${escapeHtml(sym)} → ${fmtEth(quote).slice(0, 8)} ETH`);
-      total += quote;
-      n += 1;
-    } catch { lines.push(`• $${escapeHtml(sym)} → quote gagal (skip)`); }
+      const res = await fetch(`https://testnet.tzer0.fun/api/points/${sl.address.toLowerCase()}`);
+      actions = (await res.json()).actions ?? [];
+    } catch { continue; } // API gagal untuk slot ini — skip slot, jangan crash
+    const seen = new Map();
+    for (const a of actions) if (a.token) seen.set(String(a.token).toLowerCase(), a.symbol ?? '?');
+    for (const [t, sym] of seen.entries()) {
+      const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === t);
+      if (openPos) continue; // posisi sniper open — milik exit logic
+      let bal;
+      try { bal = await erc20(t, provider).balanceOf(sl.address); } catch { continue; }
+      if (bal === 0n) continue;
+      try {
+        const { quote } = await sellValueWei(t, bal);
+        lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → ${fmtEth(quote).slice(0, 8)} ETH`);
+        items.push({ token: t, symbol: sym, walletIndex: sl.index });
+        total += quote;
+        n += 1;
+      } catch { lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → quote gagal (skip)`); }
+    }
   }
-  if (n === 0) return { text: '🧹 Tidak ada token non-sniper dengan saldo. Bersih ✨', items: [] };
-  return { text: [`🧹 <b>Sweep preview</b> — ${n} token, total ≈ <b>${fmtEth(total).slice(0, 9)} ETH</b>:`, ...lines].join('\n'), items: [...seen.entries()] };
+  if (n === 0) return { text: '🧹 Tidak ada token non-sniper dengan saldo di wallet manapun. Bersih ✨', items: [] };
+  return { text: [`🧹 <b>Sweep preview</b> — ${n} token, total ≈ <b>${fmtEth(total).slice(0, 9)} ETH</b>:`, ...lines].join('\n'), items };
 }
 
 async function sweepExecute(items) {
-  const me = ethers.getAddress(String(env.TZERO_WALLET_ADDRESS));
-  const signer = signerOf(1);
+  // items come from sweepPreview: {token, symbol, walletIndex} — each token
+  // is sold FROM THE WALLET HOLDING IT (wallet #1 or #2), not always slot 1.
   const state = readState();
-  const sniperTokens = new Set((state.positions ?? []).map((p) => p.token.toLowerCase()));
   const out = [];
-  for (const [t, sym] of items) {
-    const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === t);
-    if (openPos || sniperTokens.has(t)) continue;
+  for (const it of items) {
+    const t = it.token;
+    const sym = it.symbol ?? t.slice(0, 6);
+    const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === String(t).toLowerCase());
+    if (openPos) continue; // sama seperti preview — konsisten
     try {
-      const bal = await erc20(t, provider).balanceOf(me);
-      if (bal === 0n) continue;
-      const r = await execSell(t, 1, sym);
-      if (!r) continue; // saldo jadi 0 di tengah sweep
+      const r = await execSell(t, it.walletIndex ?? 1, sym);
+      if (!r) continue; // saldo 0 / sudah terjual
       out.push(formatSellResult(r));
-      console.log(`[bot] sweep $${sym}: ok (tx ${r.txHash})`);
+      console.log(`[bot] sweep $${sym} (slot #${it.walletIndex ?? 1}): ok (tx ${r.txHash})`);
     } catch (e) {
       out.push(`❌ $${escapeHtml(sym)}: ${escapeHtml(e.message.slice(0, 80))}`);
       console.log(`[bot] sweep $${sym}: ${e.message}`);
