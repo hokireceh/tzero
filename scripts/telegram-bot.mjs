@@ -124,7 +124,7 @@ async function openText() {
   const open = (state.positions ?? []).filter((p) => p.status === 'open');
   if (open.length === 0) return '📦 Tidak ada posisi open.';
   const lines = [];
-  let unreal = 0n;
+  let unreal = 0n, costTotal = 0n, unrealNet = 0n, known = 0;
   for (const p of open) {
     let val = null;
     try {
@@ -134,11 +134,22 @@ async function openText() {
     const ageMin = Math.round((Date.now() - (p.boughtAtMs ?? 0)) / 60000);
     let prog = '';
     try { prog = ` | progress ${Math.round(Number(await getProgressBps(provider, p.token)) / 100)}%`; } catch { /* ignore */ }
-    lines.push(`• <b>$${escapeHtml(p.symbol ?? p.token.slice(0, 8))}</b> ${ageMin}m${prog} | ${val === null ? 'nilai n/a' : `nilai ${fmtEth(val).slice(0, 8)} ETH`} | slot ${p.walletIndex ?? 1}`);
-    if (val !== null) unreal += val;
+    // Estimasi PnL unrealized: nilai jual bruto sekarang minus biaya beli
+    // (buy + gas). Sell gas (~0.000001 ETH) diabaikan — arah tren yang penting.
+    const costWei = BigInt(p.buyEthWei ?? '0') + BigInt(p.buyGasWei ?? '0');
+    let pnl = '';
+    if (val !== null) {
+      const net = val - costWei;
+      unreal += val; costTotal += costWei; unrealNet += net; known += 1;
+      const pct = costWei > 0n ? ` (${(Number(ethers.formatEther(net)) / Number(ethers.formatEther(costWei)) * 100).toFixed(1)}%)` : '';
+      pnl = ` | ${net < 0n ? '🔴' : '🟢'} est. PnL <b>${net < 0n ? '' : '+'}${fmtEth(net).slice(0, 8)} ETH</b>${pct}`;
+    }
+    lines.push(`• <b>$${escapeHtml(p.symbol ?? p.token.slice(0, 8))}</b> ${ageMin}m${prog} | ${val === null ? 'nilai n/a' : `nilai ${fmtEth(val).slice(0, 8)} ETH`}${pnl} | slot ${p.walletIndex ?? 1}`);
   }
+  const totalPct = costTotal > 0n ? ` (${(Number(ethers.formatEther(unrealNet)) / Number(ethers.formatEther(costTotal)) * 100).toFixed(1)}%)` : '';
   return [
-    `📦 <b>${open.length} posisi open</b> — nilai gabungan ≈ <b>${fmtEth(unreal).slice(0, 9)} ETH</b>`,
+    `📦 <b>${open.length} posisi open</b> — nilai ≈ <b>${fmtEth(unreal).slice(0, 9)} ETH</b>`,
+    `Est. PnL gabungan${known < open.length ? ` (${known}/${open.length} terquote)` : ''}: <b>${unrealNet < 0n ? '🔴' : '🟢'} ${unrealNet < 0n ? '' : '+'}${fmtEth(unrealNet).slice(0, 9)} ETH</b>${totalPct}`,
     ...lines,
     '',
     'Ketuk <b>💸 Jual posisi</b> di bawah untuk force sell.',
