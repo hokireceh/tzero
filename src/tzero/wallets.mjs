@@ -1,13 +1,13 @@
 // Multi-wallet helpers for the automation fleet.
 // Wallet #1 is the original automation wallet:
 //   TZERO_WALLET_ADDRESS / TZERO_WALLET_PRIVATE_KEY
-// Wallets #2..#20 use zero-padded slot keys:
-//   TZERO_WALLET_02_ADDRESS / TZERO_WALLET_02_PRIVATE_KEY, ... _20.
+// Wallets #2..#24 use zero-padded slot keys:
+//   TZERO_WALLET_02_ADDRESS / TZERO_WALLET_02_PRIVATE_KEY, ... _24.
 // Private keys live ONLY in .env (mode 600) and are never printed.
 // This module only derives/handles public addresses.
 import { ethers } from 'ethers';
 
-export const TOTAL_WALLETS = 20;
+export const TOTAL_WALLETS = 24;
 
 /** Env key names for a wallet slot. Slot 1 is the legacy unnumbered pair. */
 export function slotKeys(index) {

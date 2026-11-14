@@ -60,7 +60,7 @@ export const SLIPPAGE_BPS_MIN = 10; // 0.1%
 export const SLIPPAGE_BPS_MAX = 5000; // 50% (frontend range)
 
 /** Next sniper wallet: round-robin across funded wallets (user, 2026-11-11:
- * ALL 20 wallets rotate — "semuanya muter bulat". The sniper used to buy
+ * ALL 24 wallets rotate — "semuanya muter bulat". The sniper used to buy
  * only from wallet #1; now each buy takes the next funded wallet in turn
  * and positions record their own walletIndex, so exits sell from the
  * wallet that bought). Null/undefined anchor starts at the lowest index. */

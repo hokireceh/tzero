@@ -117,7 +117,7 @@ export function busyWalletIndices(missions) {
 
 /**
  * Pick the next backer: round-robin across funded wallets (user, 2026-11-11:
- * all 20 wallets share the work — the old lowest-index-first pick meant
+ * all 24 wallets share the work — the old lowest-index-first pick meant
  * #1–#6 did everything while #7–#20 sat idle). Starts after `afterIndex`
  * (the last backer used) and wraps around; without an anchor, starts from
  * the lowest index. `busyIndices` (wallets committed to another active

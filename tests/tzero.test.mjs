@@ -329,8 +329,9 @@ test('wallets: slot keys are unnumbered for #1 and zero-padded after', () => {
   assert.deepEqual(slotKeys(1), { addressKey: 'TZERO_WALLET_ADDRESS', privateKeyKey: 'TZERO_WALLET_PRIVATE_KEY' });
   assert.deepEqual(slotKeys(2), { addressKey: 'TZERO_WALLET_02_ADDRESS', privateKeyKey: 'TZERO_WALLET_02_PRIVATE_KEY' });
   assert.deepEqual(slotKeys(20), { addressKey: 'TZERO_WALLET_20_ADDRESS', privateKeyKey: 'TZERO_WALLET_20_PRIVATE_KEY' });
-  assert.throws(() => slotKeys(0), /1\.\.20/);
-  assert.throws(() => slotKeys(21), /1\.\.20/);
+  assert.deepEqual(slotKeys(24), { addressKey: 'TZERO_WALLET_24_ADDRESS', privateKeyKey: 'TZERO_WALLET_24_PRIVATE_KEY' });
+  assert.throws(() => slotKeys(0), /1\.\.24/);
+  assert.throws(() => slotKeys(25), /1\.\.24/);
 });
 
 test('wallets: listWalletSlots derives the address from the key when the address line is missing', () => {

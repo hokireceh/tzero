@@ -1,9 +1,9 @@
-// Create automation wallets #2..#20 (wallet #1 already exists).
+// Create automation wallets #2..#24 (wallet #1 already exists).
 // Usage: node scripts/create-wallets.mjs
 // Idempotent: slots that already have a private key in .env are reused
 // (address derived from the key), never regenerated. New keys are appended
 // to .env (mode 600) and NEVER printed — only public addresses are printed.
-// A funding checklist with all 20 addresses (no keys) is written to
+// A funding checklist with all 24 addresses (no keys) is written to
 // config/wallets.json.
 // TESTNET ONLY — Base Sepolia test ETH. Never reuse these for mainnet.
 import { ethers } from 'ethers';
