@@ -1,6 +1,7 @@
-// Upload client — UNVERIFIED endpoints (bundle-only, see docs/endpoints.md).
-// Do not use these in production flows until a real response has been
-// observed. They exist so the launch flow can be tested manually once.
+// Upload client — endpoints verified against live responses (see docs/endpoints.md).
+// GET /api/metadata-upload returns {"enabled":true}; POST /api/metadata-upload
+// and POST /api/image-upload both return real Vercel Blob URLs in production
+// use — every GB mission's metadata JSON lives on the blob via this flow.
 import { API_BASE } from './config.mjs';
 import { fetchJson, fetchWithRetry } from './http.mjs';
 
@@ -11,7 +12,9 @@ export async function metadataUploadEnabled(fetchFn) {
 }
 
 /**
- * POST /api/metadata-upload — UNVERIFIED.
+ * POST /api/metadata-upload — VERIFIED (first 200 on 2026-11-11, ChiCat;
+ * since then every GB mission's metadata JSON uploaded through this call
+ * and re-fetched live from the Vercel Blob URL it returned).
  * Body: {name, symbol, image, description, website, x, telegram}.
  * Success -> {url}; failure -> {error}.
  */

@@ -7,6 +7,11 @@
 // Token names/symbols are the user's call by delegation: the user said
 // "atur aja full otomatis maximalkan" (2026-11-11) for a 48-hour run;
 // the queue was prepared by Chi under that delegation.
+// ROLLING WINDOW (user, 2026-11-14: maximize daily, no more 1x24
+// windows): when the auto window has expired but the queue still has
+// drafts, this script rolls autoUntilMs forward 24h and persists it,
+// so the loop keeps running day after day. A missing autoUntilMs is
+// never invented, and an empty queue never triggers a roll.
 //
 // Usage:
 //   node scripts/gb-autostart.mjs [--live]
@@ -66,6 +71,33 @@ async function main() {
   const fundedIndices = slots
     .filter((s) => balances.get(s.index) >= buyWei + reserveWei)
     .map((s) => s.index);
+
+  // ROLLING WINDOW (user, 2026-11-14: maximize daily, no more 1x24
+  // windows): the auto window only gates auto-start. When it has expired
+  // but the queue still has drafts, roll it forward 24h so the loop keeps
+  // running day after day. Live + enabled persists the new window to
+  // config/gb.json; dry-run only prints the decision and writes nothing.
+  // A missing autoUntilMs is never invented, and an empty queue never
+  // triggers a roll — both keep the existing 'window ended' behavior.
+  const ROLL_WINDOW_MS = 24 * 3600 * 1000;
+  const queueForRoll = loadJson(queuePath, { version: 1, queue: [] });
+  if (
+    typeof config.autoUntilMs === 'number'
+    && Date.now() >= config.autoUntilMs
+    && (queueForRoll.queue ?? []).length > 0
+  ) {
+    const rolledUntilMs = Date.now() + ROLL_WINDOW_MS;
+    if (live && config.enabled === true) {
+      config.autoUntilMs = rolledUntilMs;
+      saveJson(configPath, config);
+      // eslint-disable-next-line no-console
+      console.log(`Auto-start: window expired — rolled autoUntilMs to ${new Date(rolledUntilMs).toISOString()} (queue depth ${(queueForRoll.queue ?? []).length}).`);
+    } else {
+      // eslint-disable-next-line no-console
+      console.log(`Auto-start: window expired — would roll autoUntilMs to ${new Date(rolledUntilMs).toISOString()} (DRY-RUN, not written).`);
+    }
+    config.autoUntilMs = rolledUntilMs;
+  }
 
   // Start up to maxConcurrentBacking missions per run (user, 2026-11-12:
   // 3 in parallel, 6 wallets each — 6x3=18, the other 2 rotate in).
