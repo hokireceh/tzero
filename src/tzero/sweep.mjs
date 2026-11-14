@@ -1,6 +1,8 @@
 // Sweep (collect-back) helpers — pure functions, no network, no signing.
-// A sweep sends (balance - gas reserve) from one automation wallet to a
-// destination address the user names. Nothing here touches private keys.
+// A sweep sends (balance - gas reserve - keep) from one automation wallet
+// to a destination address the user names. `keepWei` leaves operating
+// funds in the wallet (rolling GB + sniper keep running); 0 sweeps
+// everything except the gas reserve. Nothing here touches private keys.
 import { ethers } from 'ethers';
 
 // A plain ETH transfer costs exactly 21,000 gas.
@@ -16,23 +18,26 @@ export function sweepReserveWei(gasPriceWei) {
 
 /**
  * Build a sweep transfer request, or null when the balance does not cover
- * the gas reserve (nothing to collect from that wallet).
+ * the gas reserve plus the requested keep amount (nothing to collect
+ * from that wallet).
  * Throws on an invalid address or when the destination is the source wallet.
  */
-export function buildSweepRequest({ from, to, balanceWei, gasPriceWei }) {
+export function buildSweepRequest({ from, to, balanceWei, gasPriceWei, keepWei = 0n }) {
   if (!ethers.isAddress(from)) throw new Error(`Invalid source address: ${from}`);
   if (!ethers.isAddress(to)) throw new Error(`Invalid destination address: ${to}`);
   if (ethers.getAddress(from) === ethers.getAddress(to)) {
     throw new Error('Destination must differ from the source wallet');
   }
   const reserve = sweepReserveWei(gasPriceWei);
+  const keep = BigInt(keepWei);
   const balance = BigInt(balanceWei);
-  if (balance <= reserve) return null;
+  if (balance <= reserve + keep) return null;
   return {
     from: ethers.getAddress(from),
     to: ethers.getAddress(to),
-    value: balance - reserve,
+    value: balance - reserve - keep,
     gasLimit: SWEEP_GAS_LIMIT,
     reserveWei: reserve,
+    keepWei: keep,
   };
 }

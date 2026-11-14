@@ -375,6 +375,28 @@ test('sweep: request sends balance minus reserve', () => {
   assert.equal(request.gasLimit, 21_000n);
 });
 
+test('sweep: keep leaves the requested amount in the wallet', () => {
+  const request = buildSweepRequest({
+    from: SWEEP_FROM,
+    to: SWEEP_TO,
+    balanceWei: ethers.parseEther('3'),
+    gasPriceWei: 1_000_000_000n,
+    keepWei: ethers.parseEther('1'),
+  });
+  assert.equal(request.value, ethers.parseEther('2') - 21_000n * 1_000_000_000n * 2n);
+  assert.equal(request.keepWei, ethers.parseEther('1'));
+  assert.equal(
+    buildSweepRequest({
+      from: SWEEP_FROM,
+      to: SWEEP_TO,
+      balanceWei: ethers.parseEther('1'),
+      gasPriceWei: 1_000_000_000n,
+      keepWei: ethers.parseEther('1'),
+    }),
+    null,
+  );
+});
+
 test('sweep: returns null when the balance does not cover the reserve', () => {
   assert.equal(
     buildSweepRequest({ from: SWEEP_FROM, to: SWEEP_TO, balanceWei: 1000n, gasPriceWei: 1_000_000_000n }),

@@ -4,13 +4,15 @@
 //   node scripts/sweep.mjs --to 0xYourAddress            -> dry-run (prints the plan)
 //   node scripts/sweep.mjs --to 0xYourAddress --live     -> broadcasts the transfers
 //   node scripts/sweep.mjs --to 0xYourAddress --wallet 1 -> only wallet #1
+//   node scripts/sweep.mjs --to 0xYourAddress --keep 1   -> leave 1 ETH in each wallet
 // DRY-RUN BY DEFAULT. Live requires --live and --to.
-// Each wallet sends (balance - gas reserve); wallets whose balance does
-// not cover the reserve are skipped. The destination must be a valid
-// address and must not be one of the fleet wallets. Private keys are never
-// printed. This moves ETH between addresses ON Base Sepolia (instant) —
-// bridging it back to Sepolia L1 is a separate step with a ~7-day
-// challenge period and is NOT done here.
+// Each wallet sends (balance - gas reserve - keep); wallets whose balance
+// does not cover the reserve + keep are skipped. Without --keep the sweep
+// drains a wallet to ~0 — do NOT use that while the GB loop / sniper are
+// live. The destination must be a valid address and must not be one of the
+// fleet wallets. Private keys are never printed. This moves ETH between
+// addresses ON Base Sepolia (instant) — bridging it back to Sepolia L1 is
+// a separate step with a ~7-day challenge period and is NOT done here.
 import { ethers } from 'ethers';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,10 +57,21 @@ function parseArgs(argv) {
       throw new Error(`--wallet must be an integer 1..${TOTAL_WALLETS}`);
     }
   }
-  return { to: ethers.getAddress(to), live: argv.includes('--live'), wallet };
+  const keepIdx = argv.indexOf('--keep');
+  let keepWei = 0n;
+  if (keepIdx !== -1) {
+    if (!argv[keepIdx + 1]) throw new Error('Missing --keep <eth> — the amount to leave in each wallet.');
+    try {
+      keepWei = ethers.parseEther(argv[keepIdx + 1]);
+    } catch {
+      throw new Error(`Invalid --keep amount: ${argv[keepIdx + 1]}`);
+    }
+    if (keepWei < 0n) throw new Error('--keep must be >= 0');
+  }
+  return { to: ethers.getAddress(to), live: argv.includes('--live'), wallet, keepWei };
 }
 
-export async function runSweep({ to, live = false, wallet = null } = {}) {
+export async function runSweep({ to, live = false, wallet = null, keepWei = 0n } = {}) {
   if (!ethers.isAddress(to)) throw new Error(`Invalid destination: ${to}`);
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   const env = loadEnv(root);
@@ -82,7 +95,7 @@ export async function runSweep({ to, live = false, wallet = null } = {}) {
     const { privateKeyKey } = slotKeys(slot.index);
     const signer = new ethers.Wallet(env[privateKeyKey], provider);
     const balance = await withRetry(() => provider.getBalance(slot.address));
-    const request = buildSweepRequest({ from: slot.address, to, balanceWei: balance, gasPriceWei: gasPrice });
+    const request = buildSweepRequest({ from: slot.address, to, balanceWei: balance, gasPriceWei: gasPrice, keepWei });
     plans.push({ index: slot.index, address: slot.address, balanceEth: ethers.formatEther(balance), request });
     await sleep(200); // stay under the public RPC's 25 req/s limit
   }
@@ -119,8 +132,10 @@ if (isMain) {
     console.log(
       `#${String(p.index).padStart(2, '0')} ${p.address}  balance ${p.balanceEth} ETH  -> ` +
         (p.request
-          ? `${ethers.formatEther(p.request.value)} ETH to ${result.to}${p.txHash ? `  (tx ${p.txHash})` : ''}`
-          : 'skipped (too small to cover gas)'),
+          ? `${ethers.formatEther(p.request.value)} ETH to ${result.to}` +
+            (p.request.keepWei > 0n ? ` (keep ${ethers.formatEther(p.request.keepWei)} ETH)` : '') +
+            (p.txHash ? `  (tx ${p.txHash})` : '')
+          : 'skipped (too small to cover gas + keep)'),
     );
   }
   // eslint-disable-next-line no-console
