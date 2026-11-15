@@ -14,7 +14,7 @@ import { readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
 import { ethers } from 'ethers';
 import { loadEnv } from '../src/tzero/env.mjs';
 import {
-  getProvider, erc20, getCurve, quoteSell, quoteSellFromReserves, getProgressBps,
+  getProvider, erc20, getCurve, quoteSell, quoteSellFromReserves, getProgressBps, getPairAddress,
 } from '../src/tzero/chain.mjs';
 import { RPC_URL, CONTRACTS } from '../src/tzero/config.mjs';
 import { broadcast, buildApproveRequest, buildRouterSellRequest, buildSellRequest } from '../src/tzero/writes.mjs';
@@ -39,6 +39,42 @@ const guardConfigPath = join(root, 'config', 'sniper-guard.json');
 // already never snipes it, and the manual sale of Nov 14 was an explicit
 // one-off instruction, not a rule.
 const SWEEP_NEVER_SELL = new Set([String(CONTRACTS.t0Token).toLowerCase()]);
+// Sweep guard #3 (user-approved, 2026-11-15): show "% of pool" per token in
+// the preview and flag anything above this threshold as MENGUASAI POOL —
+// a WARNING, not a block (selling is still the user's conscious button tap;
+// cf. the $HYPE sale that drained ~94.6% of its 10.84 ETH pool).
+const POOL_WARN_PCT = 50;
+// Local mirror of the pair ABI (chain.mjs keeps it private): token0/token1
+// to locate the WNATIVE side, getReserves for the ETH-side reserve.
+const PAIR_ABI = [
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)',
+];
+
+// Share of the token's liquidity pool that selling `balanceWei` would consume:
+// graduated → amountOut / ETH-side reserve of the TzeroSwap pair (0.3% fee
+// formula, same semantics as yesterday's quote verification); still on the
+// curve → balance / tokens sold on the curve. Returns a percentage or null
+// when it cannot be computed (empty reserves, sold=0, quote failure).
+async function poolSharePct(token, balanceWei) {
+  const curve = await getCurve(provider, token);
+  if (curve.graduated) {
+    const pairAddress = curve.pair && curve.pair !== ethers.ZeroAddress ? curve.pair : await getPairAddress(provider, token);
+    if (pairAddress === ethers.ZeroAddress) return null;
+    const pair = new ethers.Contract(pairAddress, PAIR_ABI, provider);
+    const [token0, token1] = await Promise.all([pair.token0(), pair.token1()]);
+    const [reserve0, reserve1] = await pair.getReserves();
+    const side0 = String(token0).toLowerCase() === String(token).toLowerCase();
+    const reserveIn = side0 ? reserve0 : reserve1;
+    const reserveOut = side0 ? reserve1 : reserve0;
+    if (reserveIn === 0n || reserveOut === 0n) return null;
+    const out = (balanceWei * 9970n * reserveOut) / (reserveIn * 10000n + balanceWei * 9970n); // feeComplement 10000-30
+    return Number(out * 10000n / reserveOut) / 100;
+  }
+  if (curve.sold === 0n) return null;
+  return Number(balanceWei * 10000n / curve.sold) / 100;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -364,10 +400,14 @@ function scheduleSellVerify(token, walletIndex, entry) {
 
 async function sweepPreview() {
   // Scan EVERY wallet slot (wallet #2 included): token discovery via
-  // /api/points/{address} (last ~20 actions each) + on-chain balance check,
-  // skipping open sniper positions (the exit logic owns those).
+  // /api/points/{address} (last ~20 actions each) + on-chain balance check.
+  // Guard #2: skip every token the sniper EVER bought (any status, not just
+  // open) — those belong to the sniper's exit logic; a sweep in the middle
+  // of a concurrent exit scan would race it. Guard #1 (SWEEP_NEVER_SELL)
+  // and guard #3 (% of pool) apply per token below.
   const state = readState();
-  const lines = [], items = [];
+  const sniperAll = new Set((state.positions ?? []).map((p) => String(p.token).toLowerCase()));
+  const lines = [], items = [], dangerous = [];
   let total = 0n, n = 0;
   for (const sl of listWalletSlots(env)) {
     let actions = [];
@@ -378,8 +418,7 @@ async function sweepPreview() {
     const seen = new Map();
     for (const a of actions) if (a.token) seen.set(String(a.token).toLowerCase(), a.symbol ?? '?');
     for (const [t, sym] of seen.entries()) {
-      const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === t);
-      if (openPos) continue; // posisi sniper open — milik exit logic
+      if (sniperAll.has(t)) continue; // pernah dibeli sniper (apapun statusnya) — milik exit logic
       let bal;
       try { bal = await erc20(t, provider).balanceOf(sl.address); } catch { continue; }
       if (bal === 0n) continue;
@@ -389,35 +428,48 @@ async function sweepPreview() {
       }
       try {
         const { quote } = await sellValueWei(t, bal);
-        lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → ${fmtEth(quote).slice(0, 8)} ETH`);
+        let share = null;
+        try { share = await poolSharePct(t, bal); } catch { /* tak terhitung — tampilkan tanpa % */ }
+        const pctTxt = share === null ? '' : ` · <b>${share >= 10 ? share.toFixed(0) : share.toFixed(1)}%</b> dari pool`;
+        lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → ${fmtEth(quote).slice(0, 8)} ETH${pctTxt}`);
+        if (share !== null && share > POOL_WARN_PCT) {
+          dangerous.push(`$${escapeHtml(sym)} (${share.toFixed(1)}%, slot #${sl.index})`);
+        }
         items.push({ token: t, symbol: sym, walletIndex: sl.index });
         total += quote;
         n += 1;
       } catch { lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → quote gagal (skip)`); }
     }
   }
-  if (n === 0) return { text: '<h3>🧹 Sweep preview</h3><p>Tidak ada token non-sniper dengan saldo di wallet manapun. Bersih ✨</p>', items: [] };
+  if (n === 0) return { text: '<h3>🧹 Sweep preview</h3><p>Tidak ada token non-sniper dengan saldo di wallet manapun. Bersih ✨</p>', items: [], dangerous };
+  const warn = dangerous.length
+    ? `<p>⚠️ <b>MENGUASAI POOL</b>: ${dangerous.join(', ')}<br><i>Jual token ini menguras mayoritas isi pool — pastikan memang mau.</i></p>`
+    : '';
   return {
     text: [
       `<h3>🧹 Sweep preview</h3>`,
       `<p>${n} token, total ≈ <b>${fmtEth(total).slice(0, 9)} ETH</b>:</p>`,
       `<ul>${lines.map((l) => `<li>${l}</li>`).join('')}</ul>`,
-    ].join('\n'),
+      warn,
+    ].filter(Boolean).join('\n'),
     items,
+    dangerous,
   };
 }
 
 async function sweepExecute(items) {
   // items come from sweepPreview: {token, symbol, walletIndex} — each token
   // is sold FROM THE WALLET HOLDING IT (wallet #1 or #2), not always slot 1.
+  // Double-guard (recomputed HERE, not from the preview's snapshot): a buy
+  // or exit may have landed between preview and the user's confirm tap.
   const state = readState();
+  const sniperAll = new Set((state.positions ?? []).map((p) => String(p.token).toLowerCase()));
   const out = [];
   for (const it of items) {
     const t = it.token;
     const sym = it.symbol ?? t.slice(0, 6);
-    if (SWEEP_NEVER_SELL.has(String(t).toLowerCase())) continue; // dikecualikan — jangan pernah dijual
-    const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === String(t).toLowerCase());
-    if (openPos) continue; // sama seperti preview — konsisten
+    if (SWEEP_NEVER_SELL.has(String(t).toLowerCase())) continue; // guard #1 — jangan pernah dijual
+    if (sniperAll.has(String(t).toLowerCase())) continue; // guard #2 — pernah dibeli sniper, status apapun
     try {
       const r = await execSell(t, it.walletIndex ?? 1, sym);
       if (!r) continue; // saldo 0 / sudah terjual
@@ -447,7 +499,8 @@ async function onMessage(text, msgId) {
   }
   if (text === '🧹 Sweep') {
     const prev = await sweepPreview();
-    return sendCard(prev.text, { markup: prev.items.length ? { inline_keyboard: [[{ text: '✅ Jual semua', callback_data: 'sweep:yes', style: 'danger' }, { text: '❌ Batal', callback_data: 'noop' }]] } : undefined, replyTo: msgId });
+    const row = prev.items.length ? [{ text: prev.dangerous.length ? '⚠️ Jual semua' : '✅ Jual semua', callback_data: 'sweep:yes', style: 'danger' }, { text: '❌ Batal', callback_data: 'noop' }] : undefined;
+    return sendCard(prev.text, { markup: row ? { inline_keyboard: [row] } : undefined, replyTo: msgId });
   }
   return sendCard('<p>Ketuk tombol di bawah 👇</p>', { markup: REPLY_KEYBOARD, replyTo: msgId });
 }
