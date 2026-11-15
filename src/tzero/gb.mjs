@@ -334,13 +334,36 @@ export function backingWaitTimedOut(mission, nowMs, config) {
  * wallets not committed to another active mission), today's crew
  * capacity covers 5 more backers, and the auto window (autoUntilMs)
  * has not ended.
+ *
+ * Wallet reservation (deadlock 2026-11-15, Chi): a mission's footprint is
+ * 6 wallets (1 creator + 5 backers), but `fundedCount` only subtracts
+ * wallets that already bought — a half-backed mission still OWES its
+ * remaining backer slots. On 2026-11-15 ~17:23, 4 missions with 6
+ * pending slots between them plus 8 free wallets passed the old
+ * ">= 6 free" check, Mo Bao started, and the loop ended with 5
+ * missions needing 30 wallet-slots from 24 wallets (0 free, 6 slots
+ * unfillable) — a ~14h stall until the ChiBadger push freed wallets.
+ * So the free-wallet bar is now "6 free AFTER reserving every pending
+ * backer slot of every active mission": a new mission only starts when
+ * the existing missions can still finish. This subsumes the old >= 6
+ * check (pending slots are >= 0) and leaves the stuck/timeout cap
+ * exclusions untouched — a timed-out mission is fully backed, so it
+ * reserves nothing and still never blocks.
  * Returns { ok: true } or { ok: false, reason }.
  */
 export function shouldAutoStart({ missions, dailyUsage, fundedCount, queueLength, nowMs, autoUntilMs, config }) {
   if (!autoUntilMs) return { ok: false, reason: 'auto window not configured (autoUntilMs missing)' };
   if (nowMs >= autoUntilMs) return { ok: false, reason: 'auto window ended' };
   if (!queueLength || queueLength <= 0) return { ok: false, reason: 'token queue empty' };
-  if ((fundedCount ?? 0) < 6) return { ok: false, reason: `only ${fundedCount ?? 0} free funded wallets, need 6` };
+  const backerCount = config?.backerCount ?? GB_BACKER_COUNT;
+  const pendingSlots = (missions ?? []).reduce((n, m) => {
+    if (m?.status !== 'created' && m?.status !== 'backing') return n;
+    return n + Math.max(0, backerCount - ((m.backers ?? []).length));
+  }, 0);
+  const effectiveFree = (fundedCount ?? 0) - pendingSlots;
+  if (effectiveFree < 6) {
+    return { ok: false, reason: `only ${fundedCount ?? 0} free funded wallet(s) with ${pendingSlots} backer slot(s) still to fill in active mission(s) — need 6 free after reserving them` };
+  }
   const maxConcurrent = config?.maxConcurrentBacking ?? 1;
   const backing = (missions ?? []).filter(
     (m) => (m.status === 'created' || m.status === 'backing')

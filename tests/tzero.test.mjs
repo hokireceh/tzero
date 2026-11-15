@@ -624,7 +624,7 @@ test('gb: shouldAutoStart allows up to maxConcurrentBacking parallel missions', 
   const cfg3 = { ...GB_CONFIG, maxConcurrentBacking: 3 };
   const base = {
     missions: [], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
-    fundedCount: 14, queueLength: 3, nowMs: GB_NOW, autoUntilMs: GB_NOW + 48 * 3600000, config: cfg3,
+    fundedCount: 16, queueLength: 3, nowMs: GB_NOW, autoUntilMs: GB_NOW + 48 * 3600000, config: cfg3,
   };
   assert.equal(shouldAutoStart(base).ok, true);
   // 1 and 2 backing missions still allow another start under max 3.
@@ -758,11 +758,45 @@ test('gb: shouldAutoStart gates the 48h maximize loop', () => {
   // A filled (graduated, selling) mission does NOT block.
   assert.equal(shouldAutoStart({ ...base, missions: [gbMission({ status: 'filled', filledAtMs: GB_NOW })] }).ok, true);
   // A stuck backing mission (next slot overdue >60 min) does NOT block.
+  // fundedCount 10: 10 - 4 pending slots = 6 free after reserving, so the
+  // reservation passes and only the stuck exclusion is being proven here.
   const stuck = gbMission({ createdAtMs: GB_NOW - 200 * 60000, backers: [{ walletIndex: 2, atMs: GB_NOW - 200 * 60000 }] });
-  assert.equal(shouldAutoStart({ ...base, missions: [stuck], nowMs: GB_NOW }).ok, true);
+  assert.equal(shouldAutoStart({ ...base, fundedCount: 10, missions: [stuck], nowMs: GB_NOW }).ok, true);
   // Crew capacity exhausted today blocks.
   const full = { dateUtc: '2026-11-11', crew: { 2: 5, 3: 5, 4: 5, 5: 5, 6: 5, 7: 5, 1: 5 }, fuelWei: {} };
   assert.equal(shouldAutoStart({ ...base, dailyUsage: full }).ok, false);
+});
+
+test('gb: shouldAutoStart reserves pending backer slots before starting (deadlock 2026-11-15)', () => {
+  // 2026-11-15 ~17:23: 4 missions with 6 pending backer slots between
+  // them plus 8 free wallets passed the old ">= 6 free" check, Mo Bao
+  // started, and the loop ended with 5 missions needing 30 wallet-slots
+  // from 24 wallets (0 free, 6 slots unfillable) — a ~14h stall. A new
+  // mission may only start when 6 wallets remain free AFTER reserving
+  // every pending backer slot of every active mission.
+  const cfg4 = { ...GB_CONFIG, maxConcurrentBacking: 4 };
+  const base = {
+    missions: [], dailyUsage: { dateUtc: '2026-11-11', crew: {}, fuelWei: {} },
+    fundedCount: 12, queueLength: 3, nowMs: GB_NOW, autoUntilMs: GB_NOW + 48 * 3600000, config: cfg4,
+  };
+  const two = [
+    gbMission({ backers: [{ walletIndex: 2, atMs: GB_NOW }] }),
+    gbMission({ id: 'gb-2', symbol: 'T2', creatorIndex: 7, backers: [{ walletIndex: 8, atMs: GB_NOW }] }),
+  ];
+  // 2 missions x 4 pending slots = 8 reserved; 12 - 8 = 4 free < 6: no start.
+  assert.equal(shouldAutoStart({ ...base, missions: two }).ok, false);
+  // 14 free: 14 - 8 = 6 free after reserving: start allowed.
+  assert.equal(shouldAutoStart({ ...base, fundedCount: 14, missions: two }).ok, true);
+  // Fully-backed missions reserve nothing — with 4 of them the cap (not
+  // the reservation) is what blocks the 5th.
+  const full = [2, 3, 4, 5, 6].map((w) => ({ walletIndex: w, atMs: GB_NOW }));
+  const fourFull = [
+    gbMission({ backers: full }),
+    gbMission({ id: 'gb-2', symbol: 'T2', creatorIndex: 7, backers: full }),
+    gbMission({ id: 'gb-3', symbol: 'T3', creatorIndex: 9, backers: full }),
+    gbMission({ id: 'gb-4', symbol: 'T4', creatorIndex: 11, backers: full }),
+  ];
+  assert.equal(shouldAutoStart({ ...base, fundedCount: 6, missions: fourFull }).ok, false);
 });
 
 test('gb: waiting mission blocks auto-start before the wait timeout', () => {
