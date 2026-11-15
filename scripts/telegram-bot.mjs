@@ -34,6 +34,11 @@ const provider = getProvider(RPC_URL);
 const EXIT_SLIP = 200; // bps — same tolerance as the sniper's exits
 const statePath = join(root, 'state', 'sniper.json');
 const guardConfigPath = join(root, 'config', 'sniper-guard.json');
+// Tokens the sweep must NEVER touch (user, 2026-11-15: "token T0 itu
+// harusnya gak masuk untuk di jual"). T0 is the platform token — the sniper
+// already never snipes it, and the manual sale of Nov 14 was an explicit
+// one-off instruction, not a rule.
+const SWEEP_NEVER_SELL = new Set([String(CONTRACTS.t0Token).toLowerCase()]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -378,6 +383,10 @@ async function sweepPreview() {
       let bal;
       try { bal = await erc20(t, provider).balanceOf(sl.address); } catch { continue; }
       if (bal === 0n) continue;
+      if (SWEEP_NEVER_SELL.has(t)) {
+        lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) — <b>dikecualikan</b>, tidak dijual oleh sweep`);
+        continue;
+      }
       try {
         const { quote } = await sellValueWei(t, bal);
         lines.push(`• $${escapeHtml(sym)} (slot #${sl.index}) → ${fmtEth(quote).slice(0, 8)} ETH`);
@@ -406,6 +415,7 @@ async function sweepExecute(items) {
   for (const it of items) {
     const t = it.token;
     const sym = it.symbol ?? t.slice(0, 6);
+    if (SWEEP_NEVER_SELL.has(String(t).toLowerCase())) continue; // dikecualikan — jangan pernah dijual
     const openPos = (state.positions ?? []).find((p) => p.status === 'open' && p.token.toLowerCase() === String(t).toLowerCase());
     if (openPos) continue; // sama seperti preview — konsisten
     try {
