@@ -89,7 +89,13 @@ const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const fmtEth = (v) => ethers.formatEther(v);
 const eth4 = (v) => Number(ethers.formatEther(v)).toFixed(4); // ringkas, 4 desimal
 
-async function api(method, params = {}) {
+async function api(method, params = {}, timeoutMs = 30000) {
+  // Every call gets a hard abort deadline. Without this a hanging TCP
+  // connection (Telegram DC slowness, seen live 2026-11-15: getMe 41s,
+  // one fetch stuck forever) freezes the getUpdates loop indefinitely —
+  // process alive, bot silent. Long-poll getUpdates needs > its 25s
+  // server-side wait, hence 40s there. A timed-out call counts as a
+  // normal failure and hits the same retry/backoff path below.
   let last;
   for (let i = 0; i < 3; i++) {
     try {
@@ -97,13 +103,15 @@ async function api(method, params = {}) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(params),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       const j = await res.json();
       if (!j.ok) throw new Error(`${method}: ${j.description ?? res.status}`);
       return j.result;
     } catch (e) {
       last = e;
-      await sleep(1200 * (i + 1));
+      // Exponential backoff with jitter (AGENTS: never hammer an endpoint).
+      await sleep(1200 * (i + 1) + Math.floor(Math.random() * 800));
     }
   }
   throw last;
@@ -607,7 +615,7 @@ async function main() {
   for (;;) {
     let updates = [];
     try {
-      updates = await api('getUpdates', { timeout: 25, offset, allowed_updates: ['message', 'callback_query'] });
+      updates = await api('getUpdates', { timeout: 25, offset, allowed_updates: ['message', 'callback_query'] }, 40000);
     } catch (e) {
       console.log(`[bot] poll error: ${e.message} — retry 5s`);
       await sleep(5000);
