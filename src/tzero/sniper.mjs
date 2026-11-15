@@ -558,22 +558,28 @@ export function gbPatternBuy({ trades, minEthWei, maxEthWei }) {
 }
 
 /**
- * OR-series detector (user, 2026-11-12: "token dengan kode OR itu sering
- * muncul dan selalu profit... kayanya orang GB soalnya tiker awar sealu OR
- * lalu angka"). Tickers like OR1897672 / OR1966182: a GB crew's series.
- * Evidence: OR tokens fill ~7/40 recent feed items; OR1897672's creator
- * (0x3E69…) bought 0.054 ETH of OR1966182 within ~4 min of its creation;
- * a recurring 0.011 ETH scout buy appears in both; OR1897672 returned
- * +0.104 ETH (3x) for us, OR1966182 hit 53% progress ~4 min after
- * creation. The series climbs fast and has reliable follow-on buying —
- * the exact profile the 75% progress exit wants.
+ * Crew-series detector — generic, not tied to one prefix (user,
+ * 2026-11-15 ~19:03 WIB: "ya boleh dan atasi juga biar support nanti
+ * jika mereka ganti lagi"). The crew names its tokens <PREFIX><number>:
+ * OR1897672 / OR1966182 (2026-11-12), then CB3672362 / CB3673555 /
+ * CB3674642 (2026-11-15, +0.2397 ETH for us across the three) — same
+ * wallets, same 0.054 ETH slot sizes, just a new prefix. A later prefix
+ * (XY…, ZZ…, …) matches automatically, no code change needed.
+ * Pattern: 2–3 letters + at least 4 digits. The digit floor keeps short
+ * codes out (ZF15, T0); the letter cap keeps word-like tickers out
+ * (DOGE12345). The watched-wallet check in isCrewToken still catches
+ * crew tokens that change naming style entirely (e.g. CB3766518's
+ * creator 0xDcFc… was new, but its early buyers were watched wallets).
  */
-export function isOrSeriesSymbol(symbol) {
-  return /^OR\d+$/i.test(String(symbol ?? '').trim());
+export function isCrewSeriesSymbol(symbol) {
+  return /^[A-Z]{2,3}\d{4,}$/i.test(String(symbol ?? '').trim());
 }
 
+// Backward-compatible alias: the old OR-only name.
+export const isOrSeriesSymbol = isCrewSeriesSymbol;
+
 /**
- * Progress cap (bps) for a candidate: OR-series tokens get the higher
+ * Progress cap (bps) for a candidate: crew-series tokens get the higher
  * orSeriesMaxProgressBps (default 5000 = 50%) because they climb fast —
  * by the time a 1-min scan sees one it may already be at 30-50%. Curve
  * math (verified): entry 40% -> 75% exit = 1.29x; entry 50% -> 75% =
@@ -581,7 +587,7 @@ export function isOrSeriesSymbol(symbol) {
  * ~-0.001 ETH. All other filters still apply.
  */
 export function maxProgressBpsFor({ symbol, config, crew }) {
-  if (crew || isOrSeriesSymbol(symbol)) return config.orSeriesMaxProgressBps ?? 5000;
+  if (crew || isCrewSeriesSymbol(symbol)) return config.orSeriesMaxProgressBps ?? 5000;
   return config.maxProgressBps ?? 3000;
 }
 
@@ -593,7 +599,7 @@ export function maxProgressBpsFor({ symbol, config, crew }) {
  * feed window checked, but the user verified them herself — the watch
  * itself confirms or denies them as their tokens appear, at zero cost
  * when it never fires. A token counts as crew when its symbol is
- * OR-series OR any early trader / feed actor is a watched wallet — so we
+ * crew-series OR any early trader / feed actor is a watched wallet — so we
  * still catch their tokens if they change tickers, and we catch them via
  * their cross-buys, not just their creations.
  */
@@ -624,7 +630,7 @@ export function blockedTrader(trades, blockedTraders = []) {
 }
 
 export function isCrewToken({ symbol, trades, feedItems, token, watchCreators }) {
-  if (isOrSeriesSymbol(symbol)) return true;
+  if (isCrewSeriesSymbol(symbol)) return true;
   const list = watchCreators ?? [];
   if (list.length === 0) return false;
   for (const t of trades ?? []) if (isWatchedCreator(t?.trader, list)) return true;
@@ -638,7 +644,7 @@ export function isCrewToken({ symbol, trades, feedItems, token, watchCreators })
 
 /**
  * Shape check for the feed watcher: does this token look like a crew/GB
- * token — OR-series symbol, a watched creator among its feed actors, or
+ * token — crew-series symbol, a watched creator among its feed actors, or
  * exactly one distinct buyer in the feed with a GB-sized buy (0.01–0.06
  * ETH — the GB slot-0 shape)? No age check here; use isHotFreshToken
  * for the full fresh+shape test.
@@ -646,7 +652,7 @@ export function isCrewToken({ symbol, trades, feedItems, token, watchCreators })
 export function isHotShape({ symbol, token, feedItems, watchCreators = [] }) {
   const tok = String(token ?? '').toLowerCase();
   if (!tok) return false;
-  if (isOrSeriesSymbol(symbol)) return true;
+  if (isCrewSeriesSymbol(symbol)) return true;
   for (const i of feedItems ?? []) {
     if (String(i?.token ?? '').toLowerCase() !== tok) continue;
     if (isWatchedCreator(i?.actor, watchCreators)) return true;

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ethers } from 'ethers';
-import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, opportunityBuyWei, progressBpsAtBuy, qualifyingBuyersFromTrades, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
+import { blockedTrader, buyWeiRange, exitActionsFor, freshSniperState, gbPatternBuy, isCrewSeriesSymbol, isCrewToken, isHotFreshToken, isOrSeriesSymbol, isWatchedCreator, lastTradeMsExcludingBuy, maxHolderShareBps, maxProgressBpsFor, maxSellFracBps, nextSniperWalletIndex, opportunityBuyWei, progressBpsAtBuy, qualifyingBuyersFromTrades, sniperStateFor, validateSniperConfig } from '../src/tzero/sniper.mjs';
 
 const NOW = new Date('2026-11-11T15:00:00Z').getTime();
 const eth = (s) => ethers.parseEther(s);
@@ -227,23 +227,39 @@ test('sniper state preserves the rotation anchor across the UTC day rollover', (
   assert.equal(sameDay.buysToday, 2);
 });
 
-// OR-series (user 2026-11-12: OR + digits = a GB crew's series, often
-// profitable — verified: OR1897672 +0.104 ETH for us, OR1966182 hit 53%
-// in ~4 min, creator cross-buying + recurring 0.011 ETH scout buys).
-test('isOrSeriesSymbol: OR + digits only', () => {
+// Crew-series (user 2026-11-15 ~19:03 WIB: "ya boleh dan atasi juga biar
+// support nanti jika mereka ganti lagi" — the OR-only check is now a
+// generic 2–3 letters + 4+ digits pattern: OR, CB, and any prefix the
+// crew uses next. CB3672362/CB3673555/CB3674642 verified 2026-11-15,
+// +0.2397 ETH across the three).
+test('isCrewSeriesSymbol: 2-3 letters + 4+ digits, any prefix', () => {
+  assert.equal(isCrewSeriesSymbol('OR1897672'), true);
+  assert.equal(isCrewSeriesSymbol('or1966182'), true);
+  assert.equal(isCrewSeriesSymbol('CB3672362'), true);
+  assert.equal(isCrewSeriesSymbol('cb3766518'), true);
+  assert.equal(isCrewSeriesSymbol('XY99999'), true);
+  assert.equal(isCrewSeriesSymbol('ABC1234'), true);
+  assert.equal(isCrewSeriesSymbol('OR1'), false); // digit floor: <4 digits is a short code, not a series
+  assert.equal(isCrewSeriesSymbol('ZF15'), false);
+  assert.equal(isCrewSeriesSymbol('T0'), false);
+  assert.equal(isCrewSeriesSymbol('ORBCO27'), false);
+  assert.equal(isCrewSeriesSymbol('OR'), false);
+  assert.equal(isCrewSeriesSymbol('OR1897672A'), false);
+  assert.equal(isCrewSeriesSymbol('ABCD12345'), false); // 4 letters = word-like ticker
+  assert.equal(isCrewSeriesSymbol('MUSE'), false);
+  assert.equal(isCrewSeriesSymbol(null), false);
+  assert.equal(isCrewSeriesSymbol(''), false);
+});
+
+test('isOrSeriesSymbol: backward-compatible alias of isCrewSeriesSymbol', () => {
+  assert.equal(isOrSeriesSymbol('CB3672362'), true);
   assert.equal(isOrSeriesSymbol('OR1897672'), true);
-  assert.equal(isOrSeriesSymbol('or1966182'), true);
-  assert.equal(isOrSeriesSymbol('OR1'), true);
-  assert.equal(isOrSeriesSymbol('ORBCO27'), false);
-  assert.equal(isOrSeriesSymbol('OR'), false);
-  assert.equal(isOrSeriesSymbol('OR1897672A'), false);
   assert.equal(isOrSeriesSymbol('MUSE'), false);
-  assert.equal(isOrSeriesSymbol(null), false);
-  assert.equal(isOrSeriesSymbol(''), false);
 });
 
 test('maxProgressBpsFor: OR-series gets the higher cap, others the normal cap', () => {
   assert.equal(maxProgressBpsFor({ symbol: 'OR1897672', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 } }), 5000);
+  assert.equal(maxProgressBpsFor({ symbol: 'CB3672362', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 } }), 5000);
   assert.equal(maxProgressBpsFor({ symbol: 'MUSE', config: { maxProgressBps: 3000, orSeriesMaxProgressBps: 5000 } }), 3000);
   assert.equal(maxProgressBpsFor({ symbol: 'OR1966182', config: {} }), 5000);
   assert.equal(maxProgressBpsFor({ symbol: 'DURIAN', config: {} }), 3000);
@@ -303,7 +319,7 @@ test('isHotFreshToken: fresh OR / watched creator / single GB-sized buyer trigge
   // No trades and plain symbol: not hot. (A fresh OR symbol alone DOES
   // trigger — the scan re-checks buyers/progress before buying.)
   assert.equal(isHotFreshToken({ ...base, symbol: 'PLAIN', feedItems: [] }), false);
-  assert.equal(isHotFreshToken({ ...base, symbol: 'OR1', feedItems: [] }), true);
+  assert.equal(isHotFreshToken({ ...base, symbol: 'OR2052871', feedItems: [] }), true);
 });
 
 test('isCrewToken: OR symbol, watched trader, watched feed actor all count', () => {

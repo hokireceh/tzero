@@ -61,7 +61,7 @@ import {
   gbPatternBuy,
   blockedTrader,
   isCrewToken,
-  isOrSeriesSymbol,
+  isCrewSeriesSymbol,
   lastTradeMsExcludingBuy,
   maxHolderShareBps,
   maxProgressBpsFor,
@@ -447,7 +447,7 @@ async function main() {
     }
     const maxProgress = maxProgressBpsFor({ symbol: c.symbol, config, crew: c.crew });
     if (Number(progressBps) >= maxProgress) {
-      rejected.push(`${c.symbol ?? c.token}: progress ${Number(progressBps)} bps >= max ${maxProgress}${c.crew ? ' (OR-crew cap)' : isOrSeriesSymbol(c.symbol) ? ' (OR-series cap)' : ''}`);
+      rejected.push(`${c.symbol ?? c.token}: progress ${Number(progressBps)} bps >= max ${maxProgress}${c.crew ? ' (crew cap)' : isCrewSeriesSymbol(c.symbol) ? ' (crew-series cap)' : ''}`);
       continue;
     }
     checked.push({ ...c, progressBps: Number(progressBps) });
@@ -488,7 +488,7 @@ async function main() {
     const { wei: buyWeiForThis, tier: buyTier } = opportunityBuyWei({ config, candidate: c });
     const est = estimateSniperPoints(ethers.formatEther(buyWeiForThis));
     // eslint-disable-next-line no-console
-    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [OR-CREW]' : isOrSeriesSymbol(c.symbol) ? ' [OR-SERIES]' : ''}. Size ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}]. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
+    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [CREW]' : isCrewSeriesSymbol(c.symbol) ? ' [CREW-SERIES]' : ''}. Size ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}]. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
     // Rotation: this candidate's buy goes to the next funded wallet in
     // turn (anchor advances only on a successful live buy).
     const buyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
