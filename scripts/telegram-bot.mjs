@@ -34,11 +34,19 @@ const provider = getProvider(RPC_URL);
 const EXIT_SLIP = 200; // bps — same tolerance as the sniper's exits
 const statePath = join(root, 'state', 'sniper.json');
 const guardConfigPath = join(root, 'config', 'sniper-guard.json');
-// Tokens the sweep must NEVER touch (user, 2026-11-15: "token T0 itu
-// harusnya gak masuk untuk di jual"). T0 is the platform token — the sniper
+// Tokens the sweep must NEVER touch. T0 (user, 2026-11-15: "token T0 itu
+// harusnya gak masuk untuk di jual") — the platform token; the sniper
 // already never snipes it, and the manual sale of Nov 14 was an explicit
-// one-off instruction, not a rule.
-const SWEEP_NEVER_SELL = new Set([String(CONTRACTS.t0Token).toLowerCase()]);
+// one-off instruction, not a rule. HYPE + CHIDOG (Chi, 2026-11-15): the
+// user's long-term holds — the sniper only ever sells tokens it bought
+// itself, so the sweep must not dump them either. Guard #2 (skip
+// sniper-bought tokens) does NOT cover these: they were never bought by
+// the sniper, they were created/held.
+const SWEEP_NEVER_SELL = new Set([
+  String(CONTRACTS.t0Token).toLowerCase(),
+  '0xc7f0f4daadd8ef5bb7cfa0fb8f92bdd8bc7f5047', // HYPE — token milik user, long-term hold
+  '0x6946a22996980d3b374986b31a74a4db25cb7f40', // CHIDOG — misi GB, guard wallet hold
+]);
 // Sweep guard #3 (user-approved, 2026-11-15): show "% of pool" per token in
 // the preview and flag anything above this threshold as MENGUASAI POOL —
 // a WARNING, not a block (selling is still the user's conscious button tap;
@@ -123,6 +131,7 @@ const MARKUP = { parse_mode: 'HTML', link_preview_options: { is_disabled: true }
 const EXPLORER = 'https://sepolia.basescan.org';
 const txLink = (h) => `<a href="${EXPLORER}/tx/${h}"><code>${h.slice(0, 10)}…${h.slice(-6)}</code></a>`;
 const addrLink = (a) => `<a href="${EXPLORER}/address/${a}"><code>${short(a)}</code></a>`;
+const tokenLink = (a, label) => `<a href="${EXPLORER}/token/${a}">${label}</a>`;
 const EFFECT_CONFETTI = '5104881245755180586'; // 🎉 — private-chat message effect
 
 async function typing() {
@@ -255,7 +264,7 @@ async function openHtml() {
       const pct = costWei > 0n ? ` (${(Number(ethers.formatEther(net)) / Number(ethers.formatEther(costWei)) * 100).toFixed(1)}%)` : '';
       pnl = `${net < 0n ? '🔴' : '🟢'} ${net < 0n ? '' : '+'}${fmtEth(net).slice(0, 8)}${pct}`;
     }
-    rows.push(`<tr><td><b>$${escapeHtml(p.symbol ?? p.token.slice(0, 8))}</b></td><td align="right">${ageMin}m</td><td align="right">${prog}</td><td align="right">${val === null ? 'n/a' : `${fmtEth(val).slice(0, 8)} ETH`}</td><td align="right">${pnl}</td></tr>`);
+    rows.push(`<tr><td><b>${tokenLink(p.token, `$${escapeHtml(p.symbol ?? p.token.slice(0, 8))}`)}</b></td><td align="right">${ageMin}m</td><td align="right">${prog}</td><td align="right">${val === null ? 'n/a' : `${fmtEth(val).slice(0, 8)} ETH`}</td><td align="right">${pnl}</td></tr>`);
   }
   const totalPct = costTotal > 0n ? ` (${(Number(ethers.formatEther(unrealNet)) / Number(ethers.formatEther(costTotal)) * 100).toFixed(1)}%)` : '';
   return [
@@ -520,10 +529,20 @@ async function onCallback(cq) {
       if (open.length === 0) return await editCard(msg.message_id, '<h3>📦 Posisi Open</h3><p>Tidak ada posisi open.</p>');
       const rows = [];
       for (let i = 0; i < open.length; i += 2) {
-        rows.push(open.slice(i, i + 2).map((p) => ({ text: `💸 $${p.symbol ?? p.token.slice(0, 6)}`, callback_data: `sell:${p.token}:${p.walletIndex ?? 1}` })));
+        rows.push(open.slice(i, i + 2).map((p) => ({ text: `💸 $${p.symbol ?? p.token.slice(0, 6)}`, callback_data: `sellpick:${p.token}:${p.walletIndex ?? 1}` })));
       }
       rows.push([{ text: '❌ Batal', callback_data: 'noop' }]);
       return await editCard(msg.message_id, '<h3>💸 Force sell</h3><p>Pilih posisi yang mau dijual 100%:</p>', { inline_keyboard: rows });
+    }
+    // Force sell is two taps now (Chi, 2026-11-15): picking a position only
+    // shows a confirm card — the old one-tap sell fired a 100% sale on a
+    // mis-tap, while the header promised every action a Ya/Batal confirm.
+    if (data.startsWith('sellpick:')) {
+      const [, token, wIdx] = data.split(':');
+      const state = readState();
+      const pos = (state.positions ?? []).find((p) => p.token.toLowerCase() === token.toLowerCase() && p.status === 'open' && (p.walletIndex ?? 1) === Number(wIdx));
+      if (!pos) return await editCard(msg.message_id, '<p>Posisi sudah tidak open.</p>');
+      return await editCard(msg.message_id, `<h3>💸 Force sell?</h3><p>Jual 100% <b>$${escapeHtml(pos.symbol ?? token)}</b> sekarang? Ini melewati exit logic sniper (TP/SL/progress).</p>`, { inline_keyboard: [[{ text: '✅ Ya, jual 100%', callback_data: `sell:${token}:${wIdx}`, style: 'danger' }, { text: '❌ Batal', callback_data: 'noop' }]] });
     }
     if (data.startsWith('sell:')) {
       const [, token, wIdx] = data.split(':');
@@ -569,7 +588,7 @@ async function onCallback(cq) {
 }
 
 // ---------- main loop ----------
-export { statusHtml, openHtml, pnlHtml, walletHtml, sweepPreview, richToPlain }; // smoke-test hooks (read-only)
+export { statusHtml, openHtml, pnlHtml, walletHtml, sweepPreview, richToPlain, SWEEP_NEVER_SELL }; // smoke-test hooks (read-only)
 
 async function main() {
   const me = await api('getMe');

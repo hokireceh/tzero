@@ -7,6 +7,7 @@ import test from 'node:test';
 import { escapeHtml, editMessageText, createThrottledSender } from '../src/telegram/notify.mjs';
 import { formatBuyAlert, formatSellAlert } from '../src/telegram/alerts.mjs';
 import { formatStatusCard, upsertStatusCard } from '../scripts/monitor.mjs';
+import { SWEEP_NEVER_SELL } from '../scripts/telegram-bot.mjs';
 
 test('telegram: escapeHtml escapes every HTML-sensitive character', () => {
   assert.equal(escapeHtml('A<B>&C"D\'E'), 'A&lt;B&gt;&amp;C&quot;D&#39;E');
@@ -98,4 +99,23 @@ test('telegram: upsertStatusCard skips the API call when the card text is unchan
     globalThis.fetch = realFetch;
   }
   assert.equal(calls, 0, 'unchanged card makes zero API calls');
+});
+
+// Control bot (scripts/telegram-bot.mjs): sweep never-sell list + force-sell
+// callback budget. The bot module imports cleanly offline (no network at
+// import time; main() only runs when executed directly).
+test('telegram bot: SWEEP_NEVER_SELL holds T0 + HYPE + CHIDOG', () => {
+  assert.equal(SWEEP_NEVER_SELL.size, 3);
+  assert.equal(SWEEP_NEVER_SELL.has('0x15522727f10ea666ebb4fd4c23b394580f10fed4'), true); // T0
+  assert.equal(SWEEP_NEVER_SELL.has('0xc7f0f4daadd8ef5bb7cfa0fb8f92bdd8bc7f5047'), true); // HYPE
+  assert.equal(SWEEP_NEVER_SELL.has('0x6946a22996980d3b374986b31a74a4db25cb7f40'), true); // CHIDOG
+  assert.equal(SWEEP_NEVER_SELL.has('0xcd6ae05ed17913266cb8e09352fdf4dd3101f6af'), false); // CHIBADGER — sweepable
+});
+
+test('telegram bot: force-sell callback data stays within Telegram 64-byte limit', () => {
+  // Must match the callback_data built in onCallback (sellmenu / sellpick /
+  // sell) — Telegram rejects anything longer than 64 bytes.
+  const token = '0xCd6Ae05Ed17913266cb8e09352fdf4DD3101F6aF';
+  assert.ok(`sellpick:${token}:24`.length <= 64, 'sellpick fits');
+  assert.ok(`sell:${token}:24`.length <= 64, 'sell fits');
 });
