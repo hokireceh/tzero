@@ -2,6 +2,7 @@
 // Verified from the frontend bundle + /docs/contracts + live eth_chainId.
 // WARNING: this testnet runs on Base Sepolia (chain 84532), NOT on the Zero
 // chain. Zero L1 is the later mainnet; its addresses are not published yet.
+import { loadEnv } from './env.mjs';
 export const CHAIN_ID = 84532;
 export const CHAIN_NAME = 'Base Sepolia';
 export const NATIVE_SYMBOL = 'ETH';
@@ -10,8 +11,12 @@ export const NATIVE_DECIMALS = 18;
 export const API_BASE =
   process.env.TZERO_API_BASE || 'https://testnet.tzer0.fun';
 // Direct chain reads should use this public RPC, not the app's /api/rpc proxy.
+// Precedence: process.env (inline override) > .env TZERO_RPC_URL (user-provided
+// endpoint, e.g. Alchemy — key stays in .env, never committed) > public default.
+// Switched to a user-provided endpoint 2026-11-16: sepolia.base.org flapped
+// (503 / -32004) and blinded the sniper ~30 min on 2026-11-16 22:00 WIB.
 export const RPC_URL =
-  process.env.TZERO_RPC_URL || 'https://sepolia.base.org';
+  process.env.TZERO_RPC_URL || loadEnv().TZERO_RPC_URL || 'https://sepolia.base.org';
 export const EXPLORER = 'https://sepolia.basescan.org';
 
 export const CONTRACTS = Object.freeze({
@@ -47,6 +52,21 @@ export const L1_STANDARD_BRIDGE_SEPOLIA = '0xfd0Bf71F60660E2f608ed56e1659C450eB1
 export const L2_STANDARD_BRIDGE_BASE_SEPOLIA = '0x4200000000000000000000000000000000000010';
 // Default min gas limit for the L2 deposit message (RECEIVE_DEFAULT_GAS_LIMIT).
 export const BRIDGE_DEPOSIT_MIN_GAS_LIMIT = 200_000;
+
+// Direct OptimismPortal deposit (SELF) — user asked 2026-11-16: deposits
+// must show from == to == the wallet itself on L2, like the $T0 creator's
+// funding tx. Calling OptimismPortal.depositTransaction directly with
+// _to = the wallet (msg.sender is the wallet's own EOA) produces exactly
+// that: the L2 deposit tx has from == to == wallet. Verified 2026-11-16:
+// portal address from Base docs (updated 2026-11-13) AND on-chain
+// L1CrossDomainMessenger.portal() returns this address; eth_call
+// simulation of depositTransaction(wallet, 0.01 ETH, 200_000, false, 0x)
+// with msg.value == _value succeeded (no revert, no extra ETH for L2 gas).
+// The StandardBridge route stays available as a fallback builder.
+export const OPTIMISM_PORTAL_SEPOLIA = '0x49f53e41452C74589E85cA1677426Ba426459e85';
+// L2 gas limit for a plain ETH deposit to an EOA (needs 21_000; 200_000
+// mirrors the bridge default and leaves ample margin).
+export const PORTAL_DEPOSIT_GAS_LIMIT = 200_000;
 
 // Frontend polling intervals (seconds) — do not poll faster than these.
 export const POLL_INTERVAL_S = Object.freeze({

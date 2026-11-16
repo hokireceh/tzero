@@ -16,7 +16,7 @@ import { ethers } from 'ethers';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getSepoliaProvider, buildDepositRequest } from './bridge-to-base.mjs';
+import { getSepoliaProvider, buildDirectDepositRequest } from './bridge-to-base.mjs';
 import { RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
 import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/funding.mjs';
@@ -39,7 +39,9 @@ async function withRetry(fn, attempts = 5) {
     } catch (err) {
       const msg = err?.error?.message ?? err?.message ?? '';
       const rateLimited =
-        err?.error?.code === -32007 || /request limit|rate limit|429|too many requests/i.test(msg);
+        err?.error?.code === -32007 ||
+        err?.error?.code === 429 ||
+        /request limit|rate limit|429|too many requests|compute units/i.test(msg);
       if (!rateLimited || i === attempts - 1) throw err;
       await sleep(delay + Math.random() * 200);
       delay *= 2;
@@ -91,7 +93,7 @@ export async function runWatchFunding({ live = false } = {}) {
       } else {
         const { privateKeyKey } = slotKeys(slot.index);
         const signer = new ethers.Wallet(env[privateKeyKey], sepolia);
-        const request = buildDepositRequest({ to: slot.address, amountWei: amount });
+        const request = buildDirectDepositRequest({ to: slot.address, amountWei: amount });
         const tx = await signer.sendTransaction({ to: request.to, value: request.value, data: request.data });
         const receipt = await tx.wait(1);
         if (receipt.status !== 1) throw new Error(`Bridge from wallet #${slot.index} reverted: ${tx.hash}`);

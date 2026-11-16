@@ -344,6 +344,40 @@ export function pruneSeen(seen, nowMs, maxAgeMs) {
   return out;
 }
 
+/**
+ * Merge on-chain TokenCreated records into first-seen tracking (user,
+ * 2026-11-16: the API feed/indexer froze — this is the detection
+ * fallback that does not depend on the API). Same shape as
+ * firstSeenFromFeed, plus `creator` (from the event — no API lookup
+ * needed for the GB-pattern creator check) and `blockNumber` (the
+ * creation block, so the on-chain trade lookup starts exactly there).
+ * Records without a valid firstSeenMs are skipped: a token must never
+ * look fresher than its creation block. Earliest timestamp wins, same
+ * as the feed merge.
+ */
+export function firstSeenFromCreatedTokens(created, prevSeen = {}) {
+  const seen = { ...(prevSeen ?? {}) };
+  for (const c of created ?? []) {
+    if (!c || typeof c.token !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(c.token)) continue;
+    const key = c.token.toLowerCase();
+    const tsMs = Number(c.firstSeenMs ?? 0);
+    if (!Number.isFinite(tsMs) || tsMs <= 0) continue;
+    if (!seen[key] || tsMs < seen[key].firstSeenMs) {
+      seen[key] = {
+        token: c.token,
+        symbol: c.symbol ?? null,
+        creator: c.creator ?? null,
+        blockNumber: c.blockNumber ?? null,
+        firstSeenMs: tsMs,
+        firstTxHash: null,
+        missionId: null,
+        source: 'chain',
+      };
+    }
+  }
+  return seen;
+}
+
 /** Distinct buyer addresses (lowercased) from feed 'buy' items for one token. */
 export function distinctBuyers(feedItems, token) {
   const lower = String(token).toLowerCase();
@@ -979,19 +1013,20 @@ export function estimateSniperPoints(buyEth) {
 
 /** Fresh daily state for the sniper (UTC day). `seen` persists across days. */
 export function freshSniperState(date = new Date()) {
-  return { version: 1, dateUtc: todayUtc(date), buysToday: 0, lastSniperWalletIndex: null, seen: {}, positions: [] };
+  return { version: 1, dateUtc: todayUtc(date), buysToday: 0, lastSniperWalletIndex: null, lastCreatedBlock: null, seen: {}, positions: [] };
 }
 
 export function sniperStateFor(state, date = new Date()) {
   if (!state || typeof state !== 'object') return freshSniperState(date);
   if (state.dateUtc !== todayUtc(date)) {
-    return { ...freshSniperState(date), lastSniperWalletIndex: state.lastSniperWalletIndex ?? null, seen: state.seen ?? {}, positions: state.positions ?? [] };
+    return { ...freshSniperState(date), lastSniperWalletIndex: state.lastSniperWalletIndex ?? null, lastCreatedBlock: state.lastCreatedBlock ?? null, seen: state.seen ?? {}, positions: state.positions ?? [] };
   }
   return {
     version: state.version ?? 1,
     dateUtc: state.dateUtc,
     buysToday: state.buysToday ?? 0,
     lastSniperWalletIndex: state.lastSniperWalletIndex ?? null,
+    lastCreatedBlock: state.lastCreatedBlock ?? null,
     seen: state.seen ?? {},
     positions: state.positions ?? [],
   };

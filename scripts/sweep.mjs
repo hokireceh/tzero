@@ -34,7 +34,9 @@ async function withRetry(fn, attempts = 5) {
     } catch (err) {
       const msg = err?.error?.message ?? err?.message ?? '';
       const rateLimited =
-        err?.error?.code === -32007 || /request limit|rate limit|429|too many requests/i.test(msg);
+        err?.error?.code === -32007 ||
+        err?.error?.code === 429 ||
+        /request limit|rate limit|429|too many requests|compute units/i.test(msg);
       if (!rateLimited || i === attempts - 1) throw err;
       await sleep(delay + Math.random() * 200);
       delay *= 2;

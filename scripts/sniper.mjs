@@ -1,5 +1,7 @@
 // Sniper runner: trace NEW tokens from other users via the live trade
-// feed (GET /api/feed) and buy tiny amounts early, with strict exit
+// feed (GET /api/feed) AND via on-chain TokenCreated events (fallback,
+// user 2026-11-16: the API feed/indexer froze ~8h and the feed-only
+// sniper went blind), and buy tiny amounts early, with strict exit
 // discipline so we never become exit liquidity.
 // Usage:
 //   node scripts/sniper.mjs scan [--live]   — one scan (dry-run by default)
@@ -30,6 +32,8 @@ import {
   countOutsideBuys,
   erc20,
   getCurve,
+  getNewTokensFromEvents,
+  getOnChainTrades,
   getProgressBps,
   quoteBuy,
   quoteSell,
@@ -57,6 +61,7 @@ import {
   distinctTraders,
   estimateSniperPoints,
   exitActionsFor,
+  firstSeenFromCreatedTokens,
   firstSeenFromFeed,
   gbPatternBuy,
   blockedTrader,
@@ -91,16 +96,30 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** True when err is a provider rate limit (429 / -32007 / 'compute units'). */
+function isRateLimitError(err) {
+  const msg = err?.error?.message ?? err?.message ?? '';
+  return (
+    err?.error?.code === -32007 ||
+    err?.error?.code === 429 ||
+    /request limit|rate limit|429|too many requests|compute units/i.test(msg)
+  );
+}
+
+/** Infura Core: 500 credits/sec burst. A scan fires several reads
+ * (balance, quote, token balance) within ~one second and then a buy
+ * send — the send can trip 429 even when the reads passed. Pace the
+ * send into the next 1s window (2026-11-17: 2nd burst incident, 01:34
+ * WIB, blocked a $BCN0 buy). */
+const BROADCAST_PACE_MS = 1000;
+
 async function withRetry(fn, attempts = 5) {
   let delay = 500;
   for (let i = 0; ; i++) {
     try {
       return await fn();
     } catch (err) {
-      const msg = err?.error?.message ?? err?.message ?? '';
-      const rateLimited =
-        err?.error?.code === -32007 || /request limit|rate limit|429|too many requests/i.test(msg);
-      if (!rateLimited || i === attempts - 1) throw err;
+      if (!isRateLimitError(err) || i === attempts - 1) throw err;
       await sleep(delay + Math.random() * 200);
       delay *= 2;
     }
@@ -269,16 +288,82 @@ async function main() {
   const boughtTokens = new Set((state.positions ?? []).map((p) => p.token.toLowerCase()));
   const exclusions = ownTokenExclusions(loadJson(gbStatePath, {}), loadJson(gbQueuePath, {}));
 
-  // ---- 1. Detection: merge the live trade feed into first-seen tracking.
-  const feed = await getFeed();
-  const feedItems = feed.items ?? [];
+  // ---- 1. Detection: merge the live trade feed AND on-chain
+  // TokenCreated events into first-seen tracking. The feed is the
+  // primary source; the chain is the fallback that keeps working when
+  // the API feed/indexer freezes (2026-11-16: ~8h stall, sniper blind).
+  // A failed feed fetch no longer kills the scan — it just means the
+  // chain carries detection alone this minute. Same for a failed
+  // on-chain read: the watermark is NOT advanced, so the range is
+  // retried next scan instead of silently skipped.
+  let feedItems = [];
+  try {
+    const feed = await getFeed();
+    feedItems = feed.items ?? [];
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.log(`Feed unavailable (${err.message}) — continuing with on-chain discovery only.`);
+  }
+  let seen = firstSeenFromFeed(feedItems, state.seen);
+  try {
+    const latestBlock = await withRetry(() => provider.getBlockNumber());
+    if (state.lastCreatedBlock === null || state.lastCreatedBlock === undefined) {
+      state.lastCreatedBlock = Math.max(0, latestBlock - 600);
+      // eslint-disable-next-line no-console
+      console.log(`On-chain discovery initialized at block ${state.lastCreatedBlock} (latest ${latestBlock}).`);
+    }
+    // Backlog guard: tokens older than ~20 min (600 blocks) can never be
+    // candidates (maxAgeMin 10), so chewing a multi-hour backlog only
+    // burns RPC budget and stalls the scan (Alchemy 10-block eth_getLogs
+    // + 120ms pacing turned an 11.5k-block backlog into a 533s scan on
+    // 2026-11-16). Skip ahead; the missed tokens were too old to buy.
+    if (latestBlock - state.lastCreatedBlock > 600) {
+      const skipped = latestBlock - 600 - state.lastCreatedBlock;
+      state.lastCreatedBlock = latestBlock - 600;
+      // eslint-disable-next-line no-console
+      console.log(`On-chain discovery fast-forward: skipped ${skipped} stale blocks, resumed at ${state.lastCreatedBlock} (latest ${latestBlock}).`);
+    }
+    if (state.lastCreatedBlock < latestBlock) {
+      const fromBlock = state.lastCreatedBlock + 1;
+      const { tokens: created, checkedBlock } = await withRetry(() => getNewTokensFromEvents(provider, fromBlock, latestBlock));
+      // Records without a block timestamp are skipped inside
+      // firstSeenFromCreatedTokens (fail-closed on age: a token must
+      // never look fresher than its creation block).
+      seen = firstSeenFromCreatedTokens(created, seen);
+      state.lastCreatedBlock = checkedBlock;
+      if (created.length > 0) {
+        // eslint-disable-next-line no-console
+        console.log(`On-chain: ${created.length} new token(s) discovered (blocks ${fromBlock}..${latestBlock}).`);
+      }
+    }
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.log(`On-chain discovery failed (${err.message}) — continuing with feed only.`);
+  }
   state.seen = pruneSeen(
-    firstSeenFromFeed(feedItems, state.seen),
+    seen,
     nowMs,
     (config.maxAgeMin ?? 10) * 60000 + 10 * 60000,
   );
   // eslint-disable-next-line no-console
   console.log(`Feed: ${feedItems.length} items, tracking ${Object.keys(state.seen).length} first-seen tokens.`);
+
+  // On-chain trades for a candidate, in the API trade-list shape
+  // (Trade events from the Launchpad). Used when the mission API lookup
+  // fails — the indexer lags/404s on fresh tokens exactly when the
+  // sniper needs them. fromBlock is the token's creation block when
+  // known (on-chain discovery), else a ~20-min lookback.
+  const onChainTradesFor = async (entry) => {
+    const latestBlock = await withRetry(() => provider.getBlockNumber());
+    // Cap the lookback at 600 blocks (~20 min): a fresh candidate is
+    // <10 min old, so all its trades are inside this window; a stale
+    // token's creation block would otherwise force a multi-thousand
+    // block chew (Alchemy 10-block eth_getLogs + pacing) on every 404.
+    const fromBlock = Math.max(entry.blockNumber ?? 0, latestBlock - 600);
+    // getOnChainTrades fetches the head block itself (chain.mjs) — a 429
+    // there needs the same backoff as any other read, not a bare throw.
+    return withRetry(() => getOnChainTrades(provider, entry.token, fromBlock, latestBlock));
+  };
 
   // ---- 2. Candidates: cheap filters first (age / exclusion / buyers),
   // then the on-chain progress re-check (API progress can lag the chain).
@@ -299,7 +384,14 @@ async function main() {
         for (const t of distinctTraders(missionTrades, key)) buyers.add(t);
       } catch (err) {
         // eslint-disable-next-line no-console
-        console.log(`  ${entry.symbol ?? entry.token}: trades lookup failed (${err.message}) — using feed buyers only.`);
+        console.log(`  ${entry.symbol ?? entry.token}: trades lookup failed (${err.message}) — trying on-chain Trade events.`);
+        try {
+          missionTrades = await onChainTradesFor(entry);
+          for (const t of distinctTraders(missionTrades, key)) buyers.add(t);
+        } catch (err2) {
+          // eslint-disable-next-line no-console
+          console.log(`  ${entry.symbol ?? entry.token}: on-chain trades lookup failed (${err2.message}) — using feed buyers only.`);
+        }
       }
     }
     // GB-pattern bypass (user, 2026-11-12: disrupt other crews' GBs —
@@ -336,14 +428,22 @@ async function main() {
           maxEthWei: ethers.parseEther(String(config.gbPatternBuyEthMax ?? '0.05')),
         });
         if (gb) {
-          try {
-            const mission = await getMission(entry.token);
-            const creator = String(mission?.mission?.creator ?? '').toLowerCase();
+          // Creator comes from the TokenCreated event when the token was
+          // discovered on-chain — no API lookup needed (the mission API
+          // 404s on fresh tokens while its indexer lags).
+          let creator = String(entry.creator ?? '').toLowerCase();
+          if (!creator) {
+            try {
+              const mission = await getMission(entry.token);
+              creator = String(mission?.mission?.creator ?? '').toLowerCase();
+            } catch (err) {
+              gbReject = `GB-pattern creator check failed (${err.message})`;
+            }
+          }
+          if (!gbReject) {
             if (creator && creator !== gb.buyer) gbPattern = true;
             else if (!creator) gbReject = 'GB-pattern buyer check failed (no creator in mission data)';
             else gbReject = 'single buyer is the creator, not a GB backer';
-          } catch (err) {
-            gbReject = `GB-pattern creator check failed (${err.message})`;
           }
         }
       }
@@ -366,8 +466,14 @@ async function main() {
         const res = await getMissionTrades(entry.token, { limit: 100 });
         missionTrades = res.trades ?? [];
       } catch (err) {
-        rejected.push(`${entry.symbol ?? key}: holder check failed, trades lookup failed (${err.message})`);
-        continue;
+        // eslint-disable-next-line no-console
+        console.log(`  ${entry.symbol ?? entry.token}: holder-check trades lookup failed (${err.message}) — trying on-chain Trade events.`);
+        try {
+          missionTrades = await onChainTradesFor(entry);
+        } catch (err2) {
+          rejected.push(`${entry.symbol ?? key}: holder check failed, trades lookup failed (${err2.message})`);
+          continue;
+        }
       }
     }
     let holderShareBps = null;
@@ -488,7 +594,7 @@ async function main() {
     const { wei: buyWeiForThis, tier: buyTier } = opportunityBuyWei({ config, candidate: c });
     const est = estimateSniperPoints(ethers.formatEther(buyWeiForThis));
     // eslint-disable-next-line no-console
-    console.log(`Candidate $${c.symbol ?? '?'} (${c.token}) — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [CREW]' : isCrewSeriesSymbol(c.symbol) ? ' [CREW-SERIES]' : ''}. Size ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}]. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
+    console.log(`Candidate $${c.symbol ?? '?'} (${c.token})${c.source === 'chain' ? ' [ON-CHAIN]' : ''} — first seen ${Math.round((nowMs - c.firstSeenMs) / 1000)}s ago, progress ${c.progressBps} bps, ${c.buyers} distinct buyers${c.gbPattern ? ' [GB-PATTERN single slot-0 buyer]' : c.crewSingleBuyer ? ' [CREW 1-BUYER]' : `, max holder ${c.holderShareBps / 100}%`}${c.crew ? ' [CREW]' : isCrewSeriesSymbol(c.symbol) ? ' [CREW-SERIES]' : ''}. Size ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}]. Est. points IF liftoff: ${est.total} (crew ${est.crew} UNVERIFIED + fuel ${est.fuel}).`);
     // Rotation: this candidate's buy goes to the next funded wallet in
     // turn (anchor advances only on a successful live buy).
     const buyIndex = nextSniperWalletIndex({ lastIndex: state.lastSniperWalletIndex ?? null, fundedIndices });
@@ -512,7 +618,20 @@ async function main() {
     const quote = await withRetry(() => quoteBuy(provider, c.token, buyWeiForThis));
     const request = buildBuyRequest({ token: c.token, minTokensOut: computeMinOut(quote.tokensOut, config.slippageBps ?? 100), valueWei: buyWeiForThis });
     const tokenBalBefore = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
-    const tx = await broadcast(request, { confirm: true, signer: buySigner, gasLimit: LIFTOFF_GAS_LIMIT });
+    // Pace the send out of the burst of reads above (see BROADCAST_PACE_MS).
+    await sleep(BROADCAST_PACE_MS);
+    let tx;
+    try {
+      tx = await broadcast(request, { confirm: true, signer: buySigner, gasLimit: LIFTOFF_GAS_LIMIT });
+    } catch (err) {
+      if (!isRateLimitError(err)) throw err;
+      // Rate-limited send: the tx never reached the mempool, so nothing
+      // was bought and the candidate stays eligible — the next scan
+      // retries it. Never abort the scan (exits still run) for this.
+      // eslint-disable-next-line no-console
+      console.log(`  buy $${c.symbol ?? '?'} rate-limited (${err.message}) — skipping, next scan retries.`);
+      continue;
+    }
     const receipt = await tx.wait(1);
     if (receipt.status !== 1) throw new Error(`Sniper buy reverted: ${tx.hash}`);
     const tokenBalAfter = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
@@ -545,6 +664,10 @@ async function main() {
     state.buysToday += 1;
     state.lastSniperWalletIndex = buyIndex;
     boughtTokens.add(c.token.toLowerCase());
+    // Persist immediately: a crash later in this scan (e.g. the Infura
+    // 429 storm 2026-11-17 01:55 WIB) must never orphan a position that
+    // already bought on-chain — the end-of-scan save is too late.
+    saveJson(statePath, state);
     // eslint-disable-next-line no-console
     console.log(`  BOUGHT ${ethers.formatEther(buyWeiForThis)} ETH [${buyTier}] of $${c.symbol ?? '?'} with wallet #${buyIndex} (tx ${tx.hash}), got ${ethers.formatEther(tokenBalAfter - tokenBalBefore)} tokens, gas ${ethers.formatEther(gasWei)} ETH.`);
     await notifyTelegram(env, formatBuyAlert({ symbol: c.symbol, buyEth: ethers.formatEther(buyWeiForThis), tier: buyTier, walletIndex: buyIndex, progressBps: c.progressBps, txHash: tx.hash }));
@@ -605,7 +728,17 @@ async function main() {
           worstSellFracBps = sell?.worstBps;
         } catch (err) {
           // eslint-disable-next-line no-console
-          console.log(`  $${pos.symbol ?? pos.token}: trade lookup failed (${err.message}) — no-trade/anomaly exits skipped this scan.`);
+          console.log(`  $${pos.symbol ?? pos.token}: trade lookup failed (${err.message}) — trying on-chain Trade events.`);
+          try {
+            const latestBlock = await withRetry(() => provider.getBlockNumber());
+            posTrades = await withRetry(() => getOnChainTrades(provider, pos.token, pos.buyBlock ?? Math.max(0, latestBlock - 600), latestBlock));
+            lastTradeMs = lastTradeMsExcludingBuy({ trades: posTrades, buyTx: pos.buyTx });
+            const sell = maxSellFracBps({ trades: posTrades });
+            worstSellFracBps = sell?.worstBps;
+          } catch (err2) {
+            // eslint-disable-next-line no-console
+            console.log(`  $${pos.symbol ?? pos.token}: on-chain trade lookup failed (${err2.message}) — no-trade/anomaly exits skipped this scan.`);
+          }
         }
         // 2-BUY CONFIRMATION (user, 2026-11-13): count distinct outside
         // buyers since our buy — from on-chain Transfer logs first
@@ -736,6 +869,7 @@ async function main() {
           pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
           pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
           if (pos.soldBps >= 10000) pos.status = 'closed';
+          saveJson(statePath, state); // persist immediately — see buy save above.
           // eslint-disable-next-line no-console
           console.log(`    ${action.type} sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
           await notifyTelegram(env, formatSellAlert({ symbol: pos.symbol ?? pos.token, actionType: action.type, nativeOutEth: ethers.formatEther(nativeOutWei), soldBps: pos.soldBps, status: pos.status, txHash: tx.hash, netEth: pos.soldBps >= 10000 ? positionPnl(pos).netEth : null }));
@@ -755,6 +889,7 @@ async function main() {
           pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
           pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
           if (pos.soldBps >= 10000) pos.status = 'closed';
+          saveJson(statePath, state); // persist immediately — see buy save above.
           // eslint-disable-next-line no-console
           console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
           await notifyTelegram(env, formatSellAlert({ symbol: pos.symbol ?? pos.token, actionType: action.type, nativeOutEth: ethers.formatEther(nativeOutWei), soldBps: pos.soldBps, status: pos.status, txHash: tx.hash, netEth: pos.soldBps >= 10000 ? positionPnl(pos).netEth : null }));

@@ -54,6 +54,10 @@ the later mainnet. Never hardcode Zero-chain parameters.
 - Before reporting work: `node --check` every changed `.mjs` file, run
   `npm test`, re-read the diff (imports, variable names, missed awaits,
   error handlers).
+- **Mainnet reuse (user, 2026-11-15):** this code will likely run on Zero
+  mainnet too — keep chain/contract addresses and chain-specific numbers
+  in config, never baked into logic; no testnet-only assumptions in
+  shared code paths.
 
 ## Gotchas learned
 

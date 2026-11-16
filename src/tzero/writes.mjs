@@ -127,6 +127,27 @@ export function buildApproveRequest({ token, spender, amountWei }) {
   };
 }
 
+/** Build (do not send) a post-liftoff buy on TzeroSwap (Uniswap V2):
+ *  swapExactNativeForTokens(token, minOut, to, deadline) payable.
+ *  The caller computes minOut from a reserves quote (see
+ *  quoteBuyFromReserves in scripts/t0-plan.mjs) and supplies value. */
+export function buildRouterBuyRequest({ token, minOut, to, valueWei, deadline }) {
+  const toAddress = requireAddress(to, 'to');
+  const deadlineSecs = BigInt(deadline);
+  if (deadlineSecs <= 0n) throw new Error('Invalid deadline: must be a unix timestamp in seconds');
+  return {
+    to: CONTRACTS.tzeroSwapRouter,
+    value: BigInt(valueWei),
+    data: routerIface.encodeFunctionData('swapExactNativeForTokens', [
+      requireAddress(token, 'token'),
+      BigInt(minOut),
+      toAddress,
+      deadlineSecs,
+    ]),
+    description: `Swap ${ethers.formatEther(BigInt(valueWei))} native for ${token} (min out ${minOut}) to ${toAddress}`,
+  };
+}
+
 /** Build (do not send) a post-liftoff sell on TzeroSwap (Uniswap V2):
  *  swapExactTokensForNative(token, amountIn, minOut, to, deadline).
  *  The caller must approve the router for `amountIn` first (see

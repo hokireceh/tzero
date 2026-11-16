@@ -6,9 +6,11 @@ import { ethers } from 'ethers';
 import {
   BRIDGE_DEPOSIT_MIN_GAS_LIMIT,
   L1_STANDARD_BRIDGE_SEPOLIA,
+  OPTIMISM_PORTAL_SEPOLIA,
+  PORTAL_DEPOSIT_GAS_LIMIT,
   SEPOLIA_CHAIN_ID,
 } from '../src/tzero/config.mjs';
-import { buildDepositRequest, parseAmount } from '../scripts/bridge-to-base.mjs';
+import { buildDepositRequest, buildDirectDepositRequest, parseAmount } from '../scripts/bridge-to-base.mjs';
 import {
   addressOf,
   allAddressesUnique,
@@ -16,7 +18,7 @@ import {
   slotKeys,
 } from '../src/tzero/wallets.mjs';
 import { buildSweepRequest, sweepReserveWei } from '../src/tzero/sweep.mjs';
-import { TRANSFER_EVENT_TOPIC, qualifyingBuyersFromTransferLogs } from '../src/tzero/chain.mjs';
+import { TRANSFER_EVENT_TOPIC, TOKEN_CREATED_EVENT_TOPIC, TRADE_EVENT_TOPIC, createdTokensFromLogs, getLogsSafe, qualifyingBuyersFromTransferLogs, tradesFromTradeLogs } from '../src/tzero/chain.mjs';
 import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/funding.mjs';
 import {
   backingStuck,
@@ -67,14 +69,20 @@ import {
   distinctTraders,
   estimateSniperPoints,
   exitActionsFor,
+  firstSeenFromCreatedTokens,
   firstSeenFromFeed,
+  freshSniperState,
+  gbPatternBuy,
   isCandidate,
+  maxHolderShareBps,
+  maxSellFracBps,
   ownTokenExclusions,
   positionPnl,
   pruneSeen,
   selectCandidates as selectSniperCandidates,
   sniperStateFor,
   summarizePnl,
+  todayUtc,
   validateSniperConfig,
 } from '../src/tzero/sniper.mjs';
 import { MM_DEFAULTS, candleRange, signalFor, tradesLastHour, watchlistFromGb } from '../src/tzero/mm.mjs';
@@ -301,6 +309,20 @@ test('bridge: config values are the canonical Base docs values', () => {
   assert.equal(SEPOLIA_CHAIN_ID, 11155111);
   assert.equal(L1_STANDARD_BRIDGE_SEPOLIA, '0xfd0Bf71F60660E2f608ed56e1659C450eB113120');
   assert.equal(BRIDGE_DEPOSIT_MIN_GAS_LIMIT, 200_000);
+  assert.equal(OPTIMISM_PORTAL_SEPOLIA, '0x49f53e41452C74589E85cA1677426Ba426459e85');
+  assert.equal(PORTAL_DEPOSIT_GAS_LIMIT, 200_000);
+});
+
+test('bridge: direct portal deposit encodes depositTransaction to the wallet itself (SELF)', () => {
+  const request = buildDirectDepositRequest({ to: WALLET, amountWei: ethers.parseEther('0.05') });
+  assert.equal(request.to, OPTIMISM_PORTAL_SEPOLIA);
+  assert.equal(request.value, ethers.parseEther('0.05'));
+  // Selector of depositTransaction(address,uint256,uint64,bool,bytes) — computed, not hardcoded.
+  const iface = new ethers.Interface(['function depositTransaction(address _to, uint256 _value, uint64 _gasLimit, bool _isCreation, bytes _data) payable']);
+  const expected = iface.encodeFunctionData('depositTransaction', [WALLET, ethers.parseEther('0.05'), 200_000, false, '0x']);
+  assert.equal(request.data, expected);
+  assert.match(request.description, /SELF/);
+  assert.throws(() => buildDirectDepositRequest({ to: 'not-an-address', amountWei: 1n }), /Invalid recipient/);
 });
 
 test('bridge: deposit request encodes depositETHTo with the wallet as recipient', () => {
@@ -1242,4 +1264,177 @@ test('chain: qualifyingBuyersFromTransferLogs counts distinct outside buys from 
   assert.deepEqual([...out].sort(), [crew2.toLowerCase(), crew1.toLowerCase()]);
   assert.deepEqual([...qualifyingBuyersFromTransferLogs([], { launchpad: LAUNCHPAD, minTokensWei: min, exclude })], []);
   assert.deepEqual([...qualifyingBuyersFromTransferLogs(null, { launchpad: LAUNCHPAD, minTokensWei: min, exclude })], []);
+});
+
+// ---- On-chain sniper fallback (user, 2026-11-16: the API feed/indexer
+// froze ~8h — detection + trades must work straight from Launchpad
+// events, no API). Fixtures are fabricated logs, encoded exactly like
+// the real TokenCreated / Trade events (Sourcify exact_match ABI).
+const padTopic = (addr) => `0x000000000000000000000000${addr.slice(2).toLowerCase()}`;
+const coder = new ethers.AbiCoder();
+const CREATED_TOKEN = '0x3333333333333333333333333333333333333333';
+const CREATED_CREATOR = '0x4444444444444444444444444444444444444444';
+const CREATED_BLOCK = 59350000;
+const CREATED_TS = 1794789000; // seconds
+
+function createdLog({ token = CREATED_TOKEN, creator = CREATED_CREATOR, id = 19186, name = 'Fresh Token', symbol = 'FRESH', uri = 'ipfs://x', blockNumber = CREATED_BLOCK, txHash = '0x' + 'ab'.repeat(32) } = {}) {
+  return {
+    topics: [TOKEN_CREATED_EVENT_TOPIC, padTopic(token), padTopic(creator), ethers.zeroPadValue(ethers.toBeHex(id), 32)],
+    data: coder.encode(['string', 'string', 'string'], [name, symbol, uri]),
+    blockNumber,
+    transactionHash: txHash,
+    index: 0,
+  };
+}
+
+function tradeLog({ token = CREATED_TOKEN, trader, isBuy = true, nativeEth = '0.03', tokenAmount = '245706245.18', blockNumber = CREATED_BLOCK + 1, txHash = '0x' + 'cd'.repeat(32), logIndex = 0 } = {}) {
+  return {
+    topics: [TRADE_EVENT_TOPIC, padTopic(token), padTopic(trader)],
+    data: coder.encode(
+      ['bool', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256'],
+      [isBuy, ethers.parseEther(nativeEth), ethers.parseEther(tokenAmount), 0n, 0n, 0n],
+    ),
+    blockNumber,
+    transactionHash: txHash,
+    index: logIndex,
+  };
+}
+
+test('chain: createdTokensFromLogs parses TokenCreated events (symbol, creator, block timestamp)', () => {
+  const timestamps = new Map([[CREATED_BLOCK, CREATED_TS]]);
+  const out = createdTokensFromLogs([createdLog(), createdLog({ token: 'not-an-address' })], { timestamps });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].token, CREATED_TOKEN);
+  assert.equal(out[0].creator, CREATED_CREATOR.toLowerCase());
+  assert.equal(out[0].symbol, 'FRESH');
+  assert.equal(out[0].name, 'Fresh Token');
+  assert.equal(out[0].blockNumber, CREATED_BLOCK);
+  assert.equal(out[0].firstSeenMs, CREATED_TS * 1000);
+  // No timestamp for the block -> firstSeenMs null (fail-closed on age).
+  assert.equal(createdTokensFromLogs([createdLog()], { timestamps: new Map() })[0].firstSeenMs, null);
+  // Wrong topic -> ignored.
+  assert.deepEqual(createdTokensFromLogs([{ ...createdLog(), topics: [TRANSFER_EVENT_TOPIC, padTopic(CREATED_TOKEN), padTopic(CREATED_CREATOR), ethers.zeroPadValue(ethers.toBeHex(1), 32)] }], { timestamps }), []);
+  assert.deepEqual(createdTokensFromLogs([], { timestamps }), []);
+  assert.deepEqual(createdTokensFromLogs(null), []);
+});
+
+test('chain: getLogsSafe splits a range the provider rejects (Alchemy 10-block cap)', async () => {
+  const okRanges = [];
+  const provider = {
+    async getLogs(filter) {
+      if (filter.toBlock - filter.fromBlock > 10) {
+        throw new Error('eth_getLogs range exceeds 10 blocks (400 Bad Request)');
+      }
+      okRanges.push([filter.fromBlock, filter.toBlock]);
+      return [{ blockNumber: filter.fromBlock }];
+    },
+  };
+  const logs = await getLogsSafe(provider, { address: '0x0000000000000000000000000000000000000001', topics: [], fromBlock: 100, toBlock: 130 });
+  // 100-130 probes too wide, learns the 10-block cap, then serves
+  // 100-109, 110-115, 116-125, 126-130 (all <= 10 wide).
+  assert.equal(logs.length, 4);
+  assert.deepEqual(logs.map((l) => l.blockNumber), [100, 110, 116, 126]);
+  assert.ok(okRanges.every(([f, t]) => t - f <= 10));
+});
+
+test('chain: getLogsSafe passes an accepted range through unchanged', async () => {
+  let calls = 0;
+  const provider = { async getLogs() { calls++; return [{ blockNumber: 7 }]; } };
+  const logs = await getLogsSafe(provider, { fromBlock: 100, toBlock: 105 });
+  assert.equal(calls, 1);
+  assert.deepEqual(logs, [{ blockNumber: 7 }]);
+});
+
+test('chain: getLogsSafe rethrows non-range errors (e.g. 429) without splitting', async () => {
+  let calls = 0;
+  const provider = { async getLogs() { calls++; throw new Error('429 Too Many Requests'); } };
+  await assert.rejects(() => getLogsSafe(provider, { fromBlock: 100, toBlock: 130 }), /429/);
+  assert.equal(calls, 1);
+});
+
+test('chain: tradesFromTradeLogs converts Trade events to the API trade-list shape', () => {
+  const buyer1 = '0x5555555555555555555555555555555555555555';
+  const buyer2 = '0x6666666666666666666666666666666666666666';
+  const timestamps = new Map([[CREATED_BLOCK + 1, CREATED_TS + 60], [CREATED_BLOCK + 2, CREATED_TS + 120]]);
+  const logs = [
+    tradeLog({ trader: buyer1, nativeEth: '0.03', tokenAmount: '245706245.18', blockNumber: CREATED_BLOCK + 1 }),
+    tradeLog({ trader: buyer2, nativeEth: '0.05', tokenAmount: '400000000', blockNumber: CREATED_BLOCK + 2, txHash: '0x' + 'ef'.repeat(32), logIndex: 3 }),
+    tradeLog({ trader: buyer1, isBuy: false, nativeEth: '0.01', tokenAmount: '80000000', blockNumber: CREATED_BLOCK + 2, txHash: '0x' + '12'.repeat(32), logIndex: 5 }),
+  ];
+  const trades = tradesFromTradeLogs(logs, { timestamps });
+  assert.equal(trades.length, 3);
+  assert.equal(trades[0].trader, buyer1.toLowerCase());
+  assert.equal(trades[0].side, 'buy');
+  assert.equal(trades[0].nativeAmount, '0.03');
+  assert.equal(trades[0].tokenAmount, '245706245.18');
+  assert.equal(trades[0].timestamp, CREATED_TS + 60);
+  assert.equal(trades[1].logIndex, 3);
+  assert.equal(trades[2].side, 'sell');
+  assert.equal(trades[2].timestamp, CREATED_TS + 120);
+  // Missing timestamp -> null (time-based checks treat it as invisible).
+  assert.equal(tradesFromTradeLogs([tradeLog({ trader: buyer1 })], { timestamps: new Map() })[0].timestamp, null);
+  // Wrong topic -> ignored.
+  assert.deepEqual(tradesFromTradeLogs([{ ...tradeLog({ trader: buyer1 }), topics: [TRANSFER_EVENT_TOPIC, padTopic(CREATED_TOKEN), padTopic(buyer1)] }], { timestamps }), []);
+});
+
+test('sniper: firstSeenFromCreatedTokens merges on-chain discoveries (earliest wins, skips no-timestamp)', () => {
+  const now = CREATED_TS * 1000;
+  const seen = firstSeenFromCreatedTokens([
+    { token: CREATED_TOKEN, symbol: 'FRESH', creator: CREATED_CREATOR, blockNumber: CREATED_BLOCK, firstSeenMs: now },
+    { token: CREATED_TOKEN, symbol: 'FRESH', creator: CREATED_CREATOR, blockNumber: CREATED_BLOCK, firstSeenMs: now + 60000 },
+    { token: '0x7777777777777777777777777777777777777777', symbol: 'LATE', creator: CREATED_CREATOR, blockNumber: CREATED_BLOCK, firstSeenMs: null },
+    { token: 'not-an-address', symbol: 'BAD', firstSeenMs: now },
+  ]);
+  assert.equal(Object.keys(seen).length, 1);
+  const e = seen[CREATED_TOKEN.toLowerCase()];
+  assert.equal(e.firstSeenMs, now); // earliest wins
+  assert.equal(e.symbol, 'FRESH');
+  assert.equal(e.creator, CREATED_CREATOR.toLowerCase());
+  assert.equal(e.blockNumber, CREATED_BLOCK);
+  assert.equal(e.source, 'chain');
+  // A feed entry seen earlier is kept (chain merge never moves first-seen later).
+  const merged = firstSeenFromCreatedTokens(
+    [{ token: CREATED_TOKEN, symbol: 'FRESH', creator: CREATED_CREATOR, blockNumber: CREATED_BLOCK, firstSeenMs: now + 60000 }],
+    { [CREATED_TOKEN.toLowerCase()]: { token: CREATED_TOKEN, symbol: 'FRESH', firstSeenMs: now - 60000 } },
+  );
+  assert.equal(merged[CREATED_TOKEN.toLowerCase()].firstSeenMs, now - 60000);
+});
+
+test('sniper: on-chain-shaped trades pass the existing entry checks unchanged (GB-pattern, holder share, holder sell)', () => {
+  const buyer1 = '0x5555555555555555555555555555555555555555';
+  const buyer2 = '0x6666666666666666666666666666666666666666';
+  const timestamps = new Map([[CREATED_BLOCK + 1, CREATED_TS + 60], [CREATED_BLOCK + 2, CREATED_TS + 120]]);
+  // Single GB-sized buyer -> GB-pattern matches (0.03 ETH in range).
+  const single = tradesFromTradeLogs([tradeLog({ trader: buyer1, nativeEth: '0.03' })], { timestamps });
+  const gb = gbPatternBuy({ trades: single, minEthWei: ethers.parseEther('0.01'), maxEthWei: ethers.parseEther('0.05') });
+  assert.equal(gb?.buyer, buyer1.toLowerCase());
+  assert.equal(ethers.formatEther(gb.boughtNativeWei), '0.03');
+  // Two buyers -> not a GB-pattern, and distinct traders counted.
+  const two = tradesFromTradeLogs([
+    tradeLog({ trader: buyer1, nativeEth: '0.03' }),
+    tradeLog({ trader: buyer2, nativeEth: '0.05', tokenAmount: '400000000', blockNumber: CREATED_BLOCK + 2, txHash: '0x' + 'ef'.repeat(32) }),
+  ], { timestamps });
+  assert.equal(gbPatternBuy({ trades: two, minEthWei: ethers.parseEther('0.01'), maxEthWei: ethers.parseEther('0.05') }), null);
+  assert.equal(distinctTraders(two).size, 2);
+  // Largest holder owns 400M / 645.7M = ~62% -> over the 30% cap.
+  assert.ok(maxHolderShareBps({ trades: two }) >= 6000);
+  // Holder sold half their buys -> 5000 bps worst sell fraction.
+  const withSell = tradesFromTradeLogs([
+    tradeLog({ trader: buyer1, nativeEth: '0.03', tokenAmount: '245706245.18' }),
+    tradeLog({ trader: buyer2, nativeEth: '0.05', tokenAmount: '400000000', blockNumber: CREATED_BLOCK + 2, txHash: '0x' + 'ef'.repeat(32) }),
+    tradeLog({ trader: buyer2, isBuy: false, nativeEth: '0.02', tokenAmount: '200000000', blockNumber: CREATED_BLOCK + 2, txHash: '0x' + '12'.repeat(32), logIndex: 5 }),
+  ], { timestamps });
+  const sell = maxSellFracBps({ trades: withSell });
+  assert.equal(sell.trader, buyer2.toLowerCase());
+  assert.equal(sell.worstBps, 5000);
+});
+
+test('sniper: state preserves the on-chain discovery watermark across UTC-day rollover', () => {
+  const today = sniperStateFor({ version: 1, dateUtc: todayUtc(new Date(SNIPER_NOW)), buysToday: 2, lastSniperWalletIndex: 7, lastCreatedBlock: 59349999, seen: {}, positions: [] }, new Date(SNIPER_NOW));
+  assert.equal(today.lastCreatedBlock, 59349999);
+  const tomorrow = sniperStateFor({ version: 1, dateUtc: todayUtc(new Date(SNIPER_NOW)), buysToday: 2, lastSniperWalletIndex: 7, lastCreatedBlock: 59349999, seen: { a: 1 }, positions: [{ token: 'x' }] }, new Date(SNIPER_NOW + 24 * 3600000));
+  assert.equal(tomorrow.lastCreatedBlock, 59349999);
+  assert.equal(tomorrow.buysToday, 0); // daily counters still reset
+  assert.deepEqual(tomorrow.seen, { a: 1 });
+  assert.equal(freshSniperState(new Date(SNIPER_NOW)).lastCreatedBlock, null);
 });

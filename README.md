@@ -32,7 +32,7 @@ Aturan project: [`AGENTS.md`](AGENTS.md).
 | `scripts/watch-funding.mjs` | Pantau dana Sepolia baru di 20 wallet + auto-bridge ke Base Sepolia — dry-run default; `--live` butuh `config/funding.json` enabled |
 | `config/funding.json` | Aturan auto-bridge: enabled, minNewFundsEth 0,05, gasReserveEth 0,001 |
 | `scripts/monitor.mjs` | Monitor satu putaran: stateful, idempotent, alert Telegram opsional |
-| `scripts/bridge-to-base.mjs` | Bridge Sepolia ETH → Base Sepolia via L1StandardBridge — dry-run default; `--live` butuh `--amount` + wallet terdanai Sepolia |
+| `scripts/bridge-to-base.mjs` | Bridge Sepolia ETH → Base Sepolia via deposit langsung OptimismPortal (SELF: from == to == wallet) — dry-run default; `--live` butuh `--amount` + wallet terdanai Sepolia |
 | `scripts/autofuel.mjs` | Runner autofuel — dry-run default; `--live` butuh config lengkap + wallet terdanai |
 | `config/automation.json` | Parameter autofuel (default `enabled: false`, finansial `null` — hanya dari user) |
 | `scripts/smoke.mjs` | Smoke test live read-only |

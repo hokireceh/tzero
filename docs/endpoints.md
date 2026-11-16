@@ -75,6 +75,8 @@ milik Zerion, bukan LayerZero Zero).
 | WETH | `0x4200000000000000000000000000000000000006` | Bundle |
 | Faucet | **Bukan endpoint.** Hanya tautan eksternal: Coinbase CDP faucet, Superchain/Optimism console faucet, Alchemy Base Sepolia faucet. Salah satu faucet tercatat butuh 0,001 ETH di mainnet. | Bundle (tautan) |
 
+> **Catatan skrip (2026-11-16):** skrip automasi Chi (sniper, GB, grid, funding) memakai `RPC_URL` dari `src/tzero/config.mjs` — urutan `TZERO_RPC_URL` (env) > `.env` > `https://sepolia.base.org`. Sejak 2026-11-16 malam, `.env` berisi endpoint Alchemy milik user (kunci hanya di `.env`, tidak dicatat di sini) karena `sepolia.base.org` flapped (503 / -32004, sniper buta ~30 mnt 22:00 WIB). Terverifikasi: `eth_chainId` → `0x14a34`, `eth_blockNumber` jalan. Batas Alchemy Free tier: `eth_getLogs` maks 10 blok (400 bila lebih) — `src/tzero/chain.mjs` `getLogsSafe` membelah range otomatis + pacing 120 mdtk + ingat cap per proses; `withRetry` di sniper/gb-runner/sweep/watch-funding kini mengenali 429 Alchemy (kode 429 / 'compute units'). Terverifikasi ~22:30 WIB: backfill 600 blok OK (~11 dtk), 0 token baru (cross-check via sepolia.base.org juga 0 — chain memang sepi). Backlog stall ~22:47 WIB: watermark discovery macet di 59599224 (backlog 11.580 blok) dari jendela gagal 400 — scan 22:34 makan 533 dtk; fix `scripts/sniper.mjs`: backlog >600 blok di-fast-forward ke head−600 (token >20 mnt bukan kandidat) + `onChainTradesFor` di-cap 600 blok; terverifikasi watermark 59613189, backlog ~263 blok. Switch ke Infura ~23:20 WIB (user kirim URL): `TZERO_RPC_URL` di `.env` kini menunjuk Infura — teruji `eth_getLogs` range 5.000 blok OK (Alchemy cuma 10), chainId 0x14a34, backfill 600 blok ~8 dtk. Alchemy tetap fallback manual (ganti `.env` bila Infura kena limit harian 100 ribu request).
+
 ### 1.2 Endpoint API Tzero — base `https://testnet.tzer0.fun`
 
 Semua GET memakai `fetch(url, {cache:"no-store"})`; gagal → throw
@@ -762,6 +764,29 @@ Lokasi: `~/workspace/custom-skills/bonding-curve-launchpad/` dan
   (terbatas < 1 hari menurut spec). Arah sebaliknya butuh challenge
   period ~7 hari dan TIDAK diimplementasi di sini.
 
+**SELF — deposit langsung via OptimismPortal (2026-11-16, permintaan
+user):** user mau deposit kita juga kelihatan "Funded SELF" seperti tx
+creator $T0 (`from == to == wallet` di L2). Rute bridge di atas
+menghasilkan deposit L2 dengan `from` = alamat L1CrossDomainMessenger
+yang di-alias (`0xd45955f4…`, terverifikasi di deposit wallet #1 blok
+57.194.576) — bukan wallet kita. Solusinya: panggil
+`OptimismPortal.depositTransaction(_to, _value, _gasLimit, false, 0x)`
+langsung, `_to = _value = jumlah`, `_gasLimit` = 200.000,
+`msg.value = jumlah` — karena penandatangan adalah wallet itu sendiri
+(EOA), deposit L2-nya punya `from == to == wallet`.
+  - `OptimismPortal` (Sepolia): `0x49f53e41452C74589E85cA1677426Ba426459e85`
+    — terverifikasi dua arah: docs Base (update 2026-11-13) DAN on-chain
+    `L1CrossDomainMessenger.portal()`.
+  - Simulasi `eth_call` (tanpa broadcast): `depositTransaction(wallet #1,
+    0,01 ETH, 200.000, false, 0x)` dengan `msg.value == _value` SUKSES
+    (tidak revert) — tidak butuh ETH ekstra untuk gas L2.
+  - Hasil akhir identik dengan bridge (ETH nyampe di wallet yang sama,
+    waktu finalisasi sama); yang berubah cuma label pengirim di L2.
+  - Script `scripts/bridge-to-base.mjs` + `scripts/watch-funding.mjs`
+    kini memakai rute portal langsung (`buildDirectDepositRequest`); rute
+    bridge lama dipertahankan sebagai fallback satu baris
+    (`buildDepositRequest`).
+
 **Script siap:** `scripts/bridge-to-base.mjs` (dry-run default; `--live`
 untuk broadcast). Cek yang dilakukan: chain Sepolia 11155111 (RPC
 failover — `rpc.sepolia.org` sempat 522 saat dites, fallback ke
@@ -1073,6 +1098,22 @@ Saat dicek 2026-11-11 ~17:45 WIB, endpoint mengembalikan
   lalu DAN progress on-chain <2000 bps (cek ulang on-chain wajib — API
   bisa tertinggal) DAN ≥2 pembeli berbeda (distinct `actor` dari feed,
   fallback GET `/api/missions/{token}/trades` field `trader`) DAN bukan
+- **Deteksi cadangan on-chain (user, 2026-11-16 — API feed/indexer
+  MACET ~8 jam, sniper buta):** Launchpad (Sourcify exact_match)
+  meng-emit `TokenCreated(address token, address creator, uint256 id,
+  string name, string symbol, string uri)` dan `Trade(address token,
+  address trader, bool isBuy, uint256 nativeAmount, uint256 tokenAmount,
+  uint256 fee, uint256 vNative, uint256 vToken)` (token + trader
+  indexed). `scripts/sniper.mjs` kini juga merge TokenCreated events
+  (watermark `state.lastCreatedBlock`, init latest−600 blok) ke
+  first-seen, dan bila lookup trade API gagal, trade diambil dari Trade
+  events (`getOnChainTrades`, bentuk sama seperti API) — jadi deteksi +
+  evaluasi kandidat + exit no-trade/anomaly tetap jalan walau API mati.
+  Terverifikasi live 2026-11-16: `tokenCount()` 19.186 vs API 18.392
+  (indexer ketinggalan ~794 misi); token terbaru 404 di mission API.
+  Pure: `createdTokensFromLogs` / `tradesFromTradeLogs` /
+  `firstSeenFromCreatedTokens` di `src/tzero/chain.mjs` +
+  `src/tzero/sniper.mjs`; tes di `tests/tzero.test.mjs` (5 tes baru).
 - **Batas progress dilonggarkan 2026-11-11 21:13 WIB** (delegasi profit): `maxProgressBps` 2000 → **5000** — token segar melesat ke 85–95% dalam hitungan menit, jadi cap 20% tidak pernah dapat apa-apa. Poin tetap sama (160 bila liftoff) di progress beli berapa pun; filter 2 pembeli + umur 10 menit tetap jalan. Pembelian pertama: DON 21:13 WIB (0,01 ETH → 49.023.088 DON, 4024 bps, 5 pembeli), lalu CLO 21:19 WIB, JLT 21:25 WIB — cap harian 3/3 tercapai.
 - **Daily loss guard 2026-11-11 21:33 WIB** (user: "risk lose 5% harian"): `config.maxDailyLossBps: 500` — bila rugi terealisasi hari itu (posisi TERTUTUP yang dibeli hari itu, UTC) mencapai 5% dari saldo wallet sniper #1 (~0,125 ETH pada saldo ~2,5 ETH), scan berhenti membeli sampai besok; exit/jual tetap jalan. Posisi terbuka (unrealized) tidak dihitung. Pure: `dailyRealizedNetWei` + `dailyLossLimitReached` di `src/tzero/sniper.mjs`; tes di `tests/sniper-guard.test.mjs` (6 tes). Risiko berjalan maks 0,03 ETH/hari (~1,2% saldo #1) — jauh di dalam batas 5%. Profit per posisi diverifikasi saat posisi ditutup (tx hash + delta saldo) dan dilaporkan.
 - **Bugfix 2026-11-11 20:38 WIB:** scan terjadwal pertama abort karena `curve()` revert tanpa data untuk token baru ALICE (RPC belum mengindeks). Loop cek kandidat kini try/catch per kandidat (skip-dan-lanjut).
