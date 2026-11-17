@@ -16,8 +16,8 @@ import { ethers } from 'ethers';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
+import { BROADCAST_PACE_MS, RpcEndpointPool, isRateLimitError, waitForReceipt } from '../src/tzero/rpc.mjs';
 import {
   busyWalletIndices,
   canBack,
@@ -60,24 +60,6 @@ const positionsPath = join(root, 'state', 'positions.json');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function withRetry(fn, attempts = 5) {
-  let delay = 500;
-  for (let i = 0; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const msg = err?.error?.message ?? err?.message ?? '';
-      const rateLimited =
-        err?.error?.code === -32007 ||
-        err?.error?.code === 429 ||
-        /request limit|rate limit|429|too many requests|compute units/i.test(msg);
-      if (!rateLimited || i === attempts - 1) throw err;
-      await sleep(delay + Math.random() * 200);
-      delay *= 2;
-    }
-  }
 }
 
 function loadJson(path, fallback) {
@@ -130,12 +112,87 @@ async function main() {
   const env = loadEnv(root);
   const slots = listWalletSlots(env);
   const slotByIndex = new Map(slots.map((s) => [s.index, s]));
-  const provider = new ethers.JsonRpcProvider(RPC_URL, 84532, { staticNetwork: true });
-  const chainId = await withRetry(() => provider.send('eth_chainId', []));
-  if (chainId !== '0x14a34') throw new Error(`Wrong chain: ${chainId}, expected Base Sepolia 0x14a34`);
+  // Resilient RPC (2026-11-17, option (a)): 15 s per-request timeout,
+  // retry/backoff with endpoint rotation (Infura -> sepolia.base.org ->
+  // publicnode), run-wide budget so a tick fails fast instead of hanging.
+  // `provider` is a `let`: the pool rebinds it on every rotation and all
+  // closures below read it at call time, so later reads/writes use the
+  // live endpoint. No URL (and no key) is ever logged.
+  let provider = null;
+  const pool = new RpcEndpointPool({
+    onRotate: (p, i) => {
+      provider = p;
+      // eslint-disable-next-line no-console
+      console.log(`RPC rotated to fallback endpoint ${i + 1}/${pool.endpointCount} (previous endpoint rate-limited or stalled).`);
+    },
+  });
+  provider = pool.provider;
+  // Same call shape as the old local withRetry, now pool-backed.
+  const withRetry = (fn, attempts = 5) => pool.call(fn, { attempts });
+  await pool.checkChain();
 
   const state = loadJson(statePath, { version: 1, lastCreatorIndex: null, lastBackerIndex: null, dailyUsage: null, missions: [] });
   const positions = loadJson(positionsPath, { version: 1, positions: [] });
+  // Save state IMMEDIATELY after every broadcast that lands (live mode
+  // only) — a crash mid-tick must never lose a recorded buy/sell and
+  // orphan the position on-chain. The end-of-tick save stays as well.
+  const saveStateNow = () => {
+    if (!args.live || config.enabled !== true) return;
+    saveJson(statePath, state);
+    saveJson(positionsPath, positions);
+  };
+  // Broadcast-429 verification helpers (skill: a 429 on a send has an
+  // UNKNOWN outcome — never resend blindly, verify by balance delta and
+  // fail closed when verification is inconclusive). All close over the
+  // current `provider`, so they follow endpoint rotation.
+  // A buy that just landed moves the wallet's token balance by ~ the
+  // quoted tokensOut (quote is seconds old, fee already in it).
+  const verifyBuyLanded = async ({ token, walletAddress, before, expectedTokensOut }) => {
+    for (const waitMs of [5000, 10000]) {
+      await sleep(waitMs);
+      const after = await withRetry(() => erc20(token, provider).balanceOf(walletAddress));
+      const delta = after - before;
+      if (delta > 0n) {
+        const expected = BigInt(expectedTokensOut ?? 0n);
+        if (expected > 0n) {
+          const ratioBps = (delta * 10000n) / expected;
+          if (ratioBps >= 8500n && ratioBps <= 11500n) return true;
+          // eslint-disable-next-line no-console
+          console.log(`  verify: balance rose ${ethers.formatEther(delta)} tokens but expected ~${ethers.formatEther(expected)} (ratio ${ratioBps} bps) — ambiguous, NOT treating as landed.`);
+          return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  // A sell of the full balance that landed leaves 0 tokens behind.
+  const verifySellLanded = async ({ token, walletAddress }) => {
+    for (const waitMs of [5000, 10000]) {
+      await sleep(waitMs);
+      const bal = await withRetry(() => erc20(token, provider).balanceOf(walletAddress));
+      if (bal === 0n) return true;
+    }
+    return false;
+  };
+  // An approve that landed leaves allowance >= the amount to spend.
+  const verifyApproveLanded = async ({ token, owner, spender, needed }) => {
+    for (const waitMs of [5000, 10000]) {
+      await sleep(waitMs);
+      const allowance = await withRetry(() => erc20(token, provider).allowance(owner, spender));
+      if (allowance >= needed) return true;
+    }
+    return false;
+  };
+  // A create that landed bumps the launchpad's token count.
+  const verifyCreateLanded = async (tokenCountBefore) => {
+    for (const waitMs of [5000, 10000]) {
+      await sleep(waitMs);
+      const count = await withRetry(() => launchpad(provider).tokenCount());
+      if (count > tokenCountBefore) return true;
+    }
+    return false;
+  };
   state.dailyUsage = dailyUsageFor(state.dailyUsage);
   const buyWei = eth(config.backerEth ?? '0.01');
   const reserveWei = eth(config.gasReserveEth ?? '0.002');
@@ -185,9 +242,46 @@ async function main() {
       return;
     }
     const tokenCountBefore = await withRetry(() => launchpad(provider).tokenCount());
-    const tx = await broadcast(request, { confirm: true, signer: signerFor(creatorIndex), gasLimit: LIFTOFF_GAS_LIMIT });
-    const receipt = await tx.wait(1);
-    if (receipt.status !== 1) throw new Error(`Create reverted: ${tx.hash}`);
+    let tx;
+    let createVerifiedByCount = false;
+    try {
+      tx = await broadcast(request, { confirm: true, signer: signerFor(creatorIndex), gasLimit: LIFTOFF_GAS_LIMIT });
+    } catch (err) {
+      if (!isRateLimitError(err)) throw err;
+      // 429 on send: outcome unknown — never resend blindly. A create
+      // that landed bumps the launchpad token count.
+      // eslint-disable-next-line no-console
+      console.log('Create broadcast rate-limited — verifying on-chain by token count (no resend).');
+      if (!(await verifyCreateLanded(tokenCountBefore))) {
+        throw new Error('Create broadcast rate-limited and token count unchanged — deferred (no resend, no double-create).');
+      }
+      createVerifiedByCount = true;
+    }
+    let createTxHash = null;
+    let createNote = null;
+    if (createVerifiedByCount) {
+      // Broadcast 429 path: the create landed but its hash is unknown.
+      createNote = 'create-broadcast-429-verified-by-token-count';
+      // eslint-disable-next-line no-console
+      console.log('Create verified on-chain by token count (broadcast 429, hash unknown).');
+    } else {
+      let receipt;
+      try {
+        receipt = await waitForReceipt(pool, tx);
+      } catch (err) {
+        // Receipt wait failed (429/timeout): the create may still have
+        // landed — verify by count before giving up. Hash is known here.
+        if (!(await verifyCreateLanded(tokenCountBefore))) throw err;
+        createTxHash = tx.hash;
+        createNote = 'create-receipt-wait-failed-verified-by-token-count';
+        // eslint-disable-next-line no-console
+        console.log('Create verified on-chain by token count (receipt wait failed, hash known).');
+      }
+      if (!createNote) {
+        if (receipt.status !== 1) throw new Error(`Create reverted: ${tx.hash}`);
+        createTxHash = tx.hash;
+      }
+    }
     const token = await withRetry(() => launchpad(provider).tokenAt(tokenCountBefore));
     const mission = {
       id: `gb-${Date.now()}`,
@@ -199,7 +293,8 @@ async function main() {
       token,
       tokenIndex: Number(tokenCountBefore),
       createdAtMs: Date.now(),
-      createTx: tx.hash,
+      createTx: createTxHash,
+      ...(createNote ? { note: createNote } : {}),
       status: 'backing',
       backers: [],
       filledAtMs: null,
@@ -211,7 +306,7 @@ async function main() {
     state.lastCreatorIndex = creatorIndex;
     saveJson(statePath, state);
     // eslint-disable-next-line no-console
-    console.log(`Created ${args.name} (${args.symbol}) — token ${token} (tx ${tx.hash}). Backer schedule starts now.`);
+    console.log(`Created ${args.name} (${args.symbol}) — token ${token} (tx ${createTxHash ?? 'verified-by-count, hash unknown'}). Backer schedule starts now.`);
     return;
   }
 
@@ -260,17 +355,59 @@ async function main() {
           console.log(`  [dry-run] backer slot ${action.slot}: wallet #${idx} would buy ${ethers.formatEther(buyWei)} ETH of ${mission.symbol} (min out ${request.description}).`);
           continue;
         }
-        const tx = await broadcast(request, { confirm: true, signer: signerFor(idx), gasLimit: LIFTOFF_GAS_LIMIT });
-        const receipt = await tx.wait(1);
-        if (receipt.status !== 1) throw new Error(`Backer buy reverted: ${tx.hash}`);
-        mission.backers.push({ walletIndex: idx, address: wallet.address, atMs: now, buyTx: tx.hash, buyEth: ethers.formatEther(buyWei) });
-        positions.positions.push({ missionId: mission.id, walletIndex: idx, address: wallet.address, token: mission.token, buyEth: ethers.formatEther(buyWei), boughtAtMs: now, buyTx: tx.hash, soldAtMs: null, sellTx: null });
+        const tokenBalBefore = await withRetry(() => erc20(mission.token, provider).balanceOf(wallet.address));
+        // Pace the send out of the burst of reads above (Infura Core:
+        // 500 credits/sec — a buy send right after several reads trips
+        // 429; same pattern as the sniper's BROADCAST_PACE_MS).
+        await sleep(BROADCAST_PACE_MS);
+        let tx;
+        let buyVerifiedByBalance = false;
+        try {
+          tx = await broadcast(request, { confirm: true, signer: signerFor(idx), gasLimit: LIFTOFF_GAS_LIMIT });
+        } catch (err) {
+          if (!isRateLimitError(err)) throw err;
+          // 429 on send: outcome unknown — never resend blindly. The
+          // buy may have reached the mempool; verify by token-balance
+          // delta before deciding anything.
+          // eslint-disable-next-line no-console
+          console.log(`  backer slot ${action.slot}: buy broadcast rate-limited — verifying on-chain by balance (no resend).`);
+          if (!(await verifyBuyLanded({ token: mission.token, walletAddress: wallet.address, before: tokenBalBefore, expectedTokensOut: quote.tokensOut }))) {
+            throw new Error(`Backer buy broadcast rate-limited and balance shows no buy landed — deferred to next tick (no resend, no double-buy).`);
+          }
+          buyVerifiedByBalance = true;
+        }
+        let buyTxHash = null;
+        if (buyVerifiedByBalance) {
+          // eslint-disable-next-line no-console
+          console.log(`  backer slot ${action.slot}: buy verified on-chain by balance (broadcast 429, hash unknown).`);
+        } else {
+          let receipt;
+          try {
+            receipt = await waitForReceipt(pool, tx);
+          } catch (err) {
+            // Receipt wait failed (429/timeout): the buy may still have
+            // landed — verify by balance before giving up.
+            if (!(await verifyBuyLanded({ token: mission.token, walletAddress: wallet.address, before: tokenBalBefore, expectedTokensOut: quote.tokensOut }))) throw err;
+            buyVerifiedByBalance = true;
+            // eslint-disable-next-line no-console
+            console.log(`  backer slot ${action.slot}: buy verified on-chain by balance (receipt wait failed, hash known).`);
+          }
+          if (!buyVerifiedByBalance) {
+            if (receipt.status !== 1) throw new Error(`Backer buy reverted: ${tx.hash}`);
+          }
+          // Hash is known in both the normal path and the
+          // receipt-wait-failed-but-verified path.
+          buyTxHash = tx.hash;
+        }
+        mission.backers.push({ walletIndex: idx, address: wallet.address, atMs: now, buyTx: buyTxHash, buyEth: ethers.formatEther(buyWei), ...(buyVerifiedByBalance ? { note: 'buy-broadcast-429-verified-by-balance' } : {}) });
+        positions.positions.push({ missionId: mission.id, walletIndex: idx, address: wallet.address, token: mission.token, buyEth: ethers.formatEther(buyWei), boughtAtMs: now, buyTx: buyTxHash, soldAtMs: null, sellTx: null });
         state.dailyUsage.crew[idx] = (state.dailyUsage.crew[idx] ?? 0) + 1;
         state.dailyUsage.fuelWei[idx] = (BigInt(state.dailyUsage.fuelWei[idx] ?? '0') + buyWei).toString();
         state.lastBackerIndex = idx;
         busy.add(idx);
+        saveStateNow();
         // eslint-disable-next-line no-console
-        console.log(`  backer slot ${action.slot}: wallet #${idx} bought ${ethers.formatEther(buyWei)} ETH (tx ${tx.hash}).`);
+        console.log(`  backer slot ${action.slot}: wallet #${idx} bought ${ethers.formatEther(buyWei)} ETH (tx ${buyTxHash ?? 'verified-by-balance, hash unknown'}).`);
         await sleep(200);
       }
       if (action.type === 'fill') {
@@ -332,21 +469,59 @@ async function main() {
           console.log(`  [dry-run] fill: wallet #${fillIdx} would buy ${ethers.formatEther(amount)} ETH (progress ${progressBps} bps).`);
           continue;
         }
-        const tx = await broadcast(request, { confirm: true, signer: signerFor(fillIdx), gasLimit: LIFTOFF_GAS_LIMIT });
-        const receipt = await tx.wait(1);
-        if (receipt.status !== 1) throw new Error(`Fill buy reverted: ${tx.hash}`);
+        const fillWallet = slotByIndex.get(fillIdx);
+        const fillBalBefore = await withRetry(() => erc20(mission.token, provider).balanceOf(fillWallet.address));
+        await sleep(BROADCAST_PACE_MS);
+        let tx;
+        let fillVerifiedByBalance = false;
+        try {
+          tx = await broadcast(request, { confirm: true, signer: signerFor(fillIdx), gasLimit: LIFTOFF_GAS_LIMIT });
+        } catch (err) {
+          if (!isRateLimitError(err)) throw err;
+          // 429 on send: outcome unknown — never resend blindly. Verify
+          // by token-balance delta before deciding anything.
+          // eslint-disable-next-line no-console
+          console.log('  fill: buy broadcast rate-limited — verifying on-chain by balance (no resend).');
+          if (!(await verifyBuyLanded({ token: mission.token, walletAddress: fillWallet.address, before: fillBalBefore, expectedTokensOut: quote.tokensOut }))) {
+            throw new Error('Fill buy broadcast rate-limited and balance shows no buy landed — deferred to next tick (no resend, no double-fill).');
+          }
+          fillVerifiedByBalance = true;
+        }
+        let fillTxHash = null;
+        if (fillVerifiedByBalance) {
+          // eslint-disable-next-line no-console
+          console.log('  fill: buy verified on-chain by balance (broadcast 429, hash unknown).');
+        } else {
+          let receipt;
+          try {
+            receipt = await waitForReceipt(pool, tx);
+          } catch (err) {
+            if (!(await verifyBuyLanded({ token: mission.token, walletAddress: fillWallet.address, before: fillBalBefore, expectedTokensOut: quote.tokensOut }))) throw err;
+            fillVerifiedByBalance = true;
+            // eslint-disable-next-line no-console
+            console.log('  fill: buy verified on-chain by balance (receipt wait failed, hash known).');
+          }
+          if (!fillVerifiedByBalance) {
+            if (receipt.status !== 1) throw new Error(`Fill buy reverted: ${tx.hash}`);
+          }
+          fillTxHash = tx.hash;
+        }
         mission.filledEthWei = (filledWei + amount).toString();
-        mission.fillTx.push(tx.hash);
+        if (fillTxHash) mission.fillTx.push(fillTxHash);
+        if (fillVerifiedByBalance) {
+          mission.fillNotes = [...(mission.fillNotes ?? []), { atMs: Date.now(), amountEth: ethers.formatEther(amount), note: 'fill-broadcast-429-verified-by-balance' }];
+        }
         state.dailyUsage.fuelWei[fillIdx] = (BigInt(state.dailyUsage.fuelWei[fillIdx] ?? '0') + amount).toString();
+        saveStateNow();
         const after = await withRetry(() => getCurve(provider, mission.token));
         if (after.graduated) {
           mission.filledAtMs = Date.now();
           mission.status = 'filled';
           // eslint-disable-next-line no-console
-          console.log(`  fill: wallet #${fillIdx} bought ${ethers.formatEther(amount)} ETH (tx ${tx.hash}) — LIFTOFF!`);
+          console.log(`  fill: wallet #${fillIdx} bought ${ethers.formatEther(amount)} ETH (tx ${fillTxHash ?? 'verified-by-balance, hash unknown'}) — LIFTOFF!`);
         } else {
           // eslint-disable-next-line no-console
-          console.log(`  fill: wallet #${fillIdx} bought ${ethers.formatEther(amount)} ETH (tx ${tx.hash}), not graduated yet.`);
+          console.log(`  fill: wallet #${fillIdx} bought ${ethers.formatEther(amount)} ETH (tx ${fillTxHash ?? 'verified-by-balance, hash unknown'}), not graduated yet.`);
         }
         await sleep(200);
       }
@@ -378,21 +553,77 @@ async function main() {
         const signer = signerFor(action.walletIndex);
         const allowance = await withRetry(() => erc20(mission.token, provider).allowance(wallet.address, CONTRACTS.tzeroSwapRouter));
         if (allowance < bal) {
-          const approveTx = await broadcast(buildApproveRequest({ token: mission.token, spender: CONTRACTS.tzeroSwapRouter, amountWei: bal }), { confirm: true, signer });
-          const approveReceipt = await approveTx.wait(1);
-          if (approveReceipt.status !== 1) throw new Error(`Approve reverted: ${approveTx.hash}`);
+          let approveTx;
+          let approveVerified = false;
+          try {
+            approveTx = await broadcast(buildApproveRequest({ token: mission.token, spender: CONTRACTS.tzeroSwapRouter, amountWei: bal }), { confirm: true, signer });
+          } catch (err) {
+            if (!isRateLimitError(err)) throw err;
+            // eslint-disable-next-line no-console
+            console.log('  sell: approve broadcast rate-limited — verifying allowance (no resend).');
+            if (!(await verifyApproveLanded({ token: mission.token, owner: wallet.address, spender: CONTRACTS.tzeroSwapRouter, needed: bal }))) {
+              throw new Error('Approve broadcast rate-limited and allowance unchanged — sell deferred to next tick (no resend).');
+            }
+            approveVerified = true;
+          }
+          if (!approveVerified) {
+            let approveReceipt;
+            try {
+              approveReceipt = await waitForReceipt(pool, approveTx);
+            } catch (err) {
+              if (!(await verifyApproveLanded({ token: mission.token, owner: wallet.address, spender: CONTRACTS.tzeroSwapRouter, needed: bal }))) throw err;
+              approveVerified = true;
+            }
+            if (!approveVerified && approveReceipt.status !== 1) throw new Error(`Approve reverted: ${approveTx.hash}`);
+          }
         }
-        const sellTx = await broadcast(
-          buildRouterSellRequest({ token: mission.token, amountIn: bal, minOut, to: wallet.address, deadline }),
-          { confirm: true, signer },
-        );
-        const sellReceipt = await sellTx.wait(1);
-        if (sellReceipt.status !== 1) throw new Error(`Sell reverted: ${sellTx.hash}`);
-        mission.positionsSold[action.walletIndex] = { tx: sellTx.hash, atMs: Date.now() };
+        await sleep(BROADCAST_PACE_MS);
+        let sellTx;
+        let sellVerifiedByBalance = false;
+        try {
+          sellTx = await broadcast(
+            buildRouterSellRequest({ token: mission.token, amountIn: bal, minOut, to: wallet.address, deadline }),
+            { confirm: true, signer },
+          );
+        } catch (err) {
+          if (!isRateLimitError(err)) throw err;
+          // 429 on send: outcome unknown — never resend blindly. A sell
+          // that landed leaves the wallet with 0 tokens.
+          // eslint-disable-next-line no-console
+          console.log('  sell: broadcast rate-limited — verifying on-chain by balance (no resend).');
+          if (!(await verifySellLanded({ token: mission.token, walletAddress: wallet.address }))) {
+            throw new Error('Sell broadcast rate-limited and token balance unchanged — deferred to next tick (no resend, no double-sell).');
+          }
+          sellVerifiedByBalance = true;
+        }
+        let sellTxHash = null;
+        if (sellVerifiedByBalance) {
+          mission.positionsSold[action.walletIndex] = { tx: null, atMs: Date.now(), note: 'sell-broadcast-429-verified-by-balance' };
+          pos.soldAtMs = Date.now();
+          pos.sellTx = null;
+          saveStateNow();
+          // eslint-disable-next-line no-console
+          console.log(`  sell: wallet #${action.walletIndex} sold ${ethers.formatEther(bal)} ${mission.symbol} (verified by balance, hash unknown).`);
+          await sleep(200);
+          continue;
+        }
+        let sellReceipt;
+        try {
+          sellReceipt = await waitForReceipt(pool, sellTx);
+        } catch (err) {
+          if (!(await verifySellLanded({ token: mission.token, walletAddress: wallet.address }))) throw err;
+          sellVerifiedByBalance = true;
+          // eslint-disable-next-line no-console
+          console.log('  sell: verified on-chain by balance (receipt wait failed, hash known).');
+        }
+        if (!sellVerifiedByBalance && sellReceipt.status !== 1) throw new Error(`Sell reverted: ${sellTx.hash}`);
+        sellTxHash = sellTx.hash;
+        mission.positionsSold[action.walletIndex] = { tx: sellTxHash, atMs: Date.now(), ...(sellVerifiedByBalance ? { note: 'sell-receipt-wait-failed-verified-by-balance' } : {}) };
         pos.soldAtMs = Date.now();
-        pos.sellTx = sellTx.hash;
+        pos.sellTx = sellTxHash;
+        saveStateNow();
         // eslint-disable-next-line no-console
-        console.log(`  sell: wallet #${action.walletIndex} sold ${ethers.formatEther(bal)} ${mission.symbol} (tx ${sellTx.hash}).`);
+        console.log(`  sell: wallet #${action.walletIndex} sold ${ethers.formatEther(bal)} ${mission.symbol} (tx ${sellTxHash}).`);
         await sleep(200);
       }
     }

@@ -27,8 +27,8 @@ import { ethers } from 'ethers';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RPC_URL } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
+import { RpcEndpointPool } from '../src/tzero/rpc.mjs';
 import { busyWalletIndices, dailyUsageFor, shouldAutoStart } from '../src/tzero/gb.mjs';
 import { listWalletSlots } from '../src/tzero/wallets.mjs';
 
@@ -56,16 +56,32 @@ async function main() {
   const config = loadJson(configPath, {});
   const env = loadEnv(root);
   const slots = listWalletSlots(env);
-  const provider = new ethers.JsonRpcProvider(RPC_URL, 84532, { staticNetwork: true });
-  const chainId = await provider.send('eth_chainId', []);
-  if (chainId !== '0x14a34') throw new Error(`Wrong chain: ${chainId}, expected Base Sepolia 0x14a34`);
+  // Resilient RPC (2026-11-17, option (a)): the old code did bare
+  // provider.send / getBalance calls with ethers' 300 s default timeout
+  // and no retry at all — one stalled Infura call hung the whole run
+  // past the 600 s cron timeout. Now every read goes through the pool:
+  // 15 s per-request timeout, retry/backoff with endpoint rotation
+  // (Infura -> sepolia.base.org -> publicnode), run-wide budget so the
+  // run fails fast instead of hanging. `provider` is a `let`: the pool
+  // rebinds it on every rotation.
+  let provider = null;
+  const pool = new RpcEndpointPool({
+    onRotate: (p, i) => {
+      provider = p;
+      // eslint-disable-next-line no-console
+      console.log(`RPC rotated to fallback endpoint ${i + 1}/${pool.endpointCount} (previous endpoint rate-limited or stalled).`);
+    },
+  });
+  provider = pool.provider;
+  const withRetry = (fn, attempts = 5) => pool.call(fn, { attempts });
+  await pool.checkChain();
 
   const buyWei = ethers.parseEther(String(config.backerEth ?? '0.01'));
   const reserveWei = ethers.parseEther(String(config.gasReserveEth ?? '0.002'));
 
   const balances = new Map();
   for (const slot of slots) {
-    balances.set(slot.index, await provider.getBalance(slot.address));
+    balances.set(slot.index, await withRetry(() => provider.getBalance(slot.address)));
     await sleep(200);
   }
   const fundedIndices = slots
@@ -137,13 +153,22 @@ async function main() {
     }
     queue.queue.shift();
     saveJson(queuePath, queue);
+    // Bound the child run: without a timeout a stalled gb-runner start
+    // (e.g. an RPC hang) would hang this script forever — that is one
+    // of the ways the 2026-11-17 autostart runs hung >600 s. The child
+    // has its own RPC resilience + run budget; 180 s is its hard cap.
     const res = spawnSync(
       process.execPath,
       [join(root, 'scripts', 'gb-runner.mjs'), 'start', '--name', draft.name, '--symbol', draft.symbol, '--uri', draft.uri, '--live'],
-      { cwd: root, encoding: 'utf8' },
+      { cwd: root, encoding: 'utf8', timeout: 180_000 },
     );
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
+    if (res.error) {
+      queue.queue.unshift(draft);
+      saveJson(queuePath, queue);
+      throw new Error(`gb-runner start spawn failed (${res.error.code ?? res.error.message}) — draft ${draft.symbol} pushed back to the queue.`);
+    }
     if (res.status !== 0) {
       queue.queue.unshift(draft);
       saveJson(queuePath, queue);
