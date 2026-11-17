@@ -7,7 +7,7 @@
  "maxBuysPerDayUtc": null,
  "maxProgressBps": 3000,
  "minDistinctBuyers": 2,
- "note": "Sniper config v2. enabled:false + no --live = DRY-RUN (default). Live needs enabled:true AND --live. PROFIT-FIRST exits (user 2026-11-11 21:45 WIB — sniper is for profit, points come from GB): take-profit sells 50% at +50% vs buy cost (takeProfitBps 5000, takeProfitFractionBps 5000), stop-loss sells 100% at -30% vs remaining cost (stopLossBps 3000), PROGRESS EXIT sells 100% on the curve in ONE sell when progress reaches progressExitBps 7500 (75%) AND outside buying since our buy added progressExitMinOutsideBps 500 (5 points) AND at least progressExitMinBuys 2 distinct outside buyers bought >= progressExitMinBuyEth 0.03 ETH each since our buy (counted from on-chain Transfer logs, trade list as fallback) — or immediately when progress reaches the safety cap progressExitCapBps 8500 (85%), so a jackpot buy (already ~67% of the curve) is never pushed into graduation by waiting. Backstops: sell 50% at graduation via router, remaining 50% at graduation+2h; if not graduated within 4h of buy, sell 100% back on the curve; force-sell any remainder at graduation+6h. Never hold a sniped position past graduation+6h. $T0 and our own GB tokens are never sniped. GUARD #2 (user, 2026-11-14): wallet 0xc5dEe37cFB2Df92A5bbe7cB6e45dd9f7Ee88B8dC added to blockedTraders on BOTH sides (this fleet config + the guard’s config/sniper-guard.json) — the mirror rule now covers both guard wallets.",
+ "note": "Sniper config v2. enabled:false + no --live = DRY-RUN (default). Live needs enabled:true AND --live. PROFIT-FIRST exits (user 2026-11-11 21:45 WIB — sniper is for profit, points come from GB): take-profit sells 50% at +50% vs buy cost (takeProfitBps 5000, takeProfitFractionBps 5000), stop-loss sells 100% at -30% vs remaining cost (stopLossBps 3000), PROGRESS EXIT sells 100% on the curve in ONE sell when progress reaches progressExitBps 7500 (75%) AND outside buying since our buy added progressExitMinOutsideBps 500 (5 points) AND at least progressExitMinBuys 2 distinct outside buyers bought >= progressExitMinBuyEth 0.03 ETH each since our buy (counted from on-chain Transfer logs, trade list as fallback) — or immediately when progress reaches the safety cap progressExitCapBps 8500 (85%), so a jackpot buy (already ~67% of the curve) is never pushed into graduation by waiting. Backstops: sell 50% at graduation via router, remaining 50% at graduation+2h; if not graduated within 4h of buy, sell 100% back on the curve; force-sell any remainder at graduation+6h. Never hold a sniped position past graduation+6h. $T0 and our own GB tokens are never sniped. GUARD #2 (user, 2026-11-14): wallet 0xc5dEe37cFB2Df92A5bbe7cB6e45dd9f7Ee88B8dC added to blockedTraders on BOTH sides (this fleet config + the guard’s config/sniper-guard.json) — the mirror rule now covers both guard wallets. GUARD #3/#4 (user, 2026-11-15: 'disini aku tambah 2 wallet jaga'): guard wallets 0x913A9Eaadc515bC25551c3f7FB2b8a5215073eca + 0x326fF10EDACC93Aa345c9F0D5e3e9591c8A4CB16 (slots 3-4 in the guard server .env, funded by the user) added to blockedTraders on BOTH sides (this fleet config + the guard's config/sniper-guard.json) — the mirror rule now covers FOUR guard wallets; this fleet-side list = 4 entries. Verified distinct from all 24 armada wallets.",
  "slippageBps": 100,
  "exitSlippageBps": 200,
  "sniperWallet": 1,
@@ -40,7 +40,9 @@
  ],
  "blockedTraders": [
   "0x004218a3CFf962910dAA98c4566A1C4212Ae4d4A",
-  "0xc5dEe37cFB2Df92A5bbe7cB6e45dd9f7Ee88B8dC"
+  "0xc5dEe37cFB2Df92A5bbe7cB6e45dd9f7Ee88B8dC",
+  "0x913A9Eaadc515bC25551c3f7FB2b8a5215073eca",
+  "0x326fF10EDACC93Aa345c9F0D5e3e9591c8A4CB16"
  ],
  "buyEthMin": "0.05",
  "buyEthMax": "0.10",
