@@ -37,7 +37,7 @@ export function formatBuyAlert({ symbol, buyEth, tier, walletIndex, progressBps,
  * take-profit) no P&L is shown: received is below buy cost until the
  * rest sells, so a net there would mislead.
  */
-export function formatSellAlert({ symbol, actionType, nativeOutEth, soldBps, status, txHash, netEth = null }) {
+export function formatSellAlert({ symbol, actionType, nativeOutEth, soldBps, status, txHash, netEth = null, streamedToSafe = false }) {
   const closed = Number(soldBps) >= 10000;
   let pnl = '';
   if (closed && netEth !== null && netEth !== undefined) {
@@ -47,5 +47,6 @@ export function formatSellAlert({ symbol, actionType, nativeOutEth, soldBps, sta
     }
   }
   const closedTag = closed || status === 'closed' ? ' — <b>position CLOSED</b>' : '';
-  return `🔴 <b>$${escapeHtml(symbol ?? '?')}</b> ${escapeHtml(exitLabel(actionType))} → sold for ${escapeHtml(nativeOutEth)} ETH (${Number(soldBps) / 100}% sold${closedTag}${pnl})\ntx <code>${escapeHtml(txHash)}</code>`;
+  const streamTag = streamedToSafe ? ' → Safe' : '';
+  return `🔴 <b>$${escapeHtml(symbol ?? '?')}</b> ${escapeHtml(exitLabel(actionType))} → sold for ${escapeHtml(nativeOutEth)} ETH (${Number(soldBps) / 100}% sold${closedTag}${pnl})${streamTag}\ntx <code>${escapeHtml(txHash)}</code>`;
 }

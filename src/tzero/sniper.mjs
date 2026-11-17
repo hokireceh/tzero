@@ -179,6 +179,25 @@ export function validateSniperConfig(config) {
   if (config.maxDailyLossBps !== undefined && (typeof config.maxDailyLossBps !== 'number' || !Number.isInteger(config.maxDailyLossBps) || config.maxDailyLossBps < 1 || config.maxDailyLossBps > 10000)) {
     errors.push('maxDailyLossBps must be an integer between 1 and 10000 (bps of the sniper wallet balance; default 500 = 5%/day)');
   }
+  // Profit Safe-streaming (user, 2026-11-17: "oke sesuai saranmu asal
+  // jejak sybill aman"): router sells stream proceeds to the Safe when
+  // the selling wallet holds more than profitSafeThresholdEth; otherwise
+  // proceeds return to the wallet. Both fields are OPTIONAL — absent =
+  // streaming off (current behavior). The guard server's
+  // sniper-guard.json has neither field and stays unaffected.
+  if (config.profitSafeAddress !== undefined && !ethers.isAddress(String(config.profitSafeAddress))) {
+    errors.push('profitSafeAddress must be a valid wallet address (the Safe that receives streamed router-sell proceeds)');
+  }
+  if (config.profitSafeThresholdEth !== undefined) {
+    try {
+      if (ethers.parseEther(String(config.profitSafeThresholdEth)) <= 0n) errors.push('profitSafeThresholdEth must be > 0');
+    } catch {
+      errors.push('profitSafeThresholdEth must be a valid ETH amount string (e.g. "1")');
+    }
+  }
+  if (config.profitSafeThresholdEth !== undefined && config.profitSafeAddress === undefined) {
+    errors.push('profitSafeThresholdEth is set but profitSafeAddress is missing — streaming needs both');
+  }
   for (const field of ['takeProfitBps', 'takeProfitFractionBps', 'stopLossBps', 'maxHolderShareBps', 'progressExitBps']) {
     if (config[field] !== undefined && (typeof config[field] !== 'number' || !Number.isInteger(config[field]) || config[field] < 1 || config[field] > 10000)) {
       errors.push(`${field} must be an integer between 1 and 10000 (bps; defaults: takeProfitBps 5000, takeProfitFractionBps 5000, stopLossBps 3000, maxHolderShareBps 3000, progressExitBps 7500)`);
@@ -987,15 +1006,82 @@ export function dailyRealizedNetWei({ positions, nowMs = Date.now() } = {}) {
   return net;
 }
 
+/** Uniswap V2 Swap event topic0 (pair Swap logs). */
+export const SWAP_EVENT_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822';
+
+/**
+ * ETH received by a router sell, read from the Swap event(s) in its
+ * receipt. A token -> WETH swap emits exactly one Swap log whose nonzero
+ * amountOut is the WETH amount (= ETH after the 1:1 unwrap). Returns
+ * BigInt wei, or null when the receipt has no decodable Swap event —
+ * the caller must FAIL CLOSED on null (never record 0 proceeds).
+ * This replaces the wallet-balance-delta measurement for ROUTER sells:
+ * when proceeds go to the Safe, the selling wallet's delta is ~0 and
+ * would record every streamed sell as a ~100% loss.
+ */
+export function swapEventNativeOutWei(receipt) {
+  for (const log of receipt?.logs ?? []) {
+    if ((log.topics?.[0] ?? '').toLowerCase() !== SWAP_EVENT_TOPIC) continue;
+    try {
+      const [, , a0out, a1out] = ethers.AbiCoder.defaultAbiCoder().decode(
+        ['uint256', 'uint256', 'uint256', 'uint256'], log.data);
+      return a0out > 0n ? a0out : a1out;
+    } catch {
+      continue; // undecodable Swap log — keep looking, fail closed below
+    }
+  }
+  return null;
+}
+
+/**
+ * Profit Safe-streaming threshold (wei). 0n = streaming disabled (no
+ * Safe address configured, or threshold unparsable). Default threshold
+ * is 1 ETH when only the address is set.
+ */
+export function profitSafeThresholdWei(config) {
+  if (!config?.profitSafeAddress || !ethers.isAddress(String(config.profitSafeAddress))) return 0n;
+  try {
+    const t = ethers.parseEther(String(config.profitSafeThresholdEth ?? '1'));
+    return t > 0n ? t : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+/**
+ * Where a router sell's proceeds go. Returns the checksummed Safe
+ * address when the selling wallet holds MORE than the threshold (strict
+ * >: at exactly the threshold proceeds stay in the wallet), else null
+ * (proceeds return to the selling wallet). Curve sells never use this
+ * — launchpad.sell has no recipient parameter and always pays the
+ * caller. Pure function: the threshold logic is unit-tested, the live
+ * wiring (balBefore -> this -> router `to`) is in scripts/sniper.mjs.
+ */
+export function profitSafeRecipient({ config, walletBalanceWei } = {}) {
+  const thresholdWei = profitSafeThresholdWei(config);
+  if (thresholdWei === 0n) return null;
+  return BigInt(walletBalanceWei ?? '0') > thresholdWei
+    ? ethers.getAddress(String(config.profitSafeAddress))
+    : null;
+}
+
 /**
  * Daily loss guard (user, 2026-11-11: max 5% loss/day on the sniper wallet).
  * limitWei = walletBalanceWei * maxDailyLossBps / 10000 (default 500 bps).
  * Returns { reached, limitWei, realizedNetWei }.
  * reached when today's realized net <= -limitWei. Exits are never blocked —
  * only new buys stop.
+ * minBalanceWei (optional, default 0n = no floor): floors the denominator.
+ * Safe-streaming converges selling wallets toward the threshold (1 ETH),
+ * which would shrink the limit to 5% of ~1 ETH; the floor keeps the
+ * guard from ever getting tighter than 5% of the working capital it
+ * protects. Above the floor the guard behaves exactly as before.
  */
-export function dailyLossLimitReached({ positions, walletBalanceWei, maxDailyLossBps = 500, nowMs = Date.now() } = {}) {
-  const limitWei = (BigInt(walletBalanceWei ?? '0') * BigInt(maxDailyLossBps ?? 500)) / 10000n;
+export function dailyLossLimitReached({ positions, walletBalanceWei, maxDailyLossBps = 500, nowMs = Date.now(), minBalanceWei = 0n } = {}) {
+  const balanceWei = BigInt(walletBalanceWei ?? '0');
+  const floorWei = BigInt(minBalanceWei ?? '0');
+  const baseWei = balanceWei > floorWei ? balanceWei : floorWei;
+  const limitWei = (baseWei * BigInt(maxDailyLossBps ?? 500)) / 10000n;
   const realizedNetWei = dailyRealizedNetWei({ positions, nowMs });
   return { reached: realizedNetWei <= -limitWei, limitWei, realizedNetWei };
 }

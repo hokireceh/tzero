@@ -75,9 +75,12 @@ import {
   ownTokenExclusions,
   positionPnl,
   pruneSeen,
+  profitSafeRecipient,
+  profitSafeThresholdWei,
   qualifyingBuyersFromTrades,
   sniperStateFor,
   summarizePnl,
+  swapEventNativeOutWei,
   todayUtc,
   validateSniperConfig,
 } from '../src/tzero/sniper.mjs';
@@ -161,7 +164,11 @@ async function notifyTelegram(env, text) {
   }
 }
 
-/** ETH proceeds of a sell tx from the wallet's balance delta + gas cost. */
+/** ETH proceeds of a CURVE sell tx from the wallet's balance delta + gas
+ * cost. Curve sells always pay the selling wallet (launchpad.sell has no
+ * recipient parameter), so the delta is exact. Router sells use
+ * swapEventNativeOutWei instead — when proceeds stream to the Safe the
+ * wallet delta is ~0 and would record every streamed sell as a loss. */
 async function sellProceeds(provider, walletAddress, balanceBeforeWei, receipt) {
   const balanceAfterWei = await withRetry(() => provider.getBalance(walletAddress));
   const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
@@ -254,6 +261,16 @@ async function main() {
     throw new Error(
       `Sniper refused (live):\n- ${errors.length > 0 ? errors.join('\n- ') : 'config.enabled is not true in config/sniper.json'}`,
     );
+  }
+  // Profit Safe-streaming (user, 2026-11-17): when configured, router
+  // sells stream proceeds to the Safe while the selling wallet holds
+  // more than the threshold; otherwise proceeds return to the wallet.
+  // Logged once per scan (address included) — per-sell logs below only
+  // say "-> Safe". 0n = streaming off (no Safe configured).
+  const safeThresholdWei = profitSafeThresholdWei(config);
+  if (safeThresholdWei > 0n) {
+    // eslint-disable-next-line no-console
+    console.log(`  profit Safe-streaming ON: router sells stream to ${config.profitSafeAddress} when the selling wallet holds > ${ethers.formatEther(safeThresholdWei)} ETH, otherwise proceeds return to the wallet.`);
   }
   if (!live && errors.length > 0) {
     // eslint-disable-next-line no-console
@@ -577,6 +594,11 @@ async function main() {
     walletBalanceWei: nextBuyWallet ? await withRetry(() => provider.getBalance(nextBuyWallet.address)) : 0n,
     maxDailyLossBps: config.maxDailyLossBps ?? 500,
     nowMs,
+    // Safe-streaming floor: wallets converge toward the 1 ETH working
+    // capital, so the guard denominator never drops below the threshold
+    // (limit never tighter than 5% of 1 ETH). Above the threshold the
+    // guard behaves exactly as before.
+    minBalanceWei: safeThresholdWei,
   });
   if (lossGuard.reached) {
     // eslint-disable-next-line no-console
@@ -827,8 +849,15 @@ async function main() {
         // eslint-disable-next-line no-console
         console.log(`  $${pos.symbol ?? pos.token}: ${action.reason}.`);
         if (!live) {
+          // Read-only preview of the streaming decision for router
+          // sells (curve sells always return to the wallet).
+          let streamNote = '';
+          if (!action.type.endsWith('-curve')) {
+            const dryBal = await withRetry(() => provider.getBalance(posWallet.address));
+            streamNote = profitSafeRecipient({ config, walletBalanceWei: dryBal }) ? ' -> Safe' : ' -> wallet';
+          }
           // eslint-disable-next-line no-console
-          console.log(`  [dry-run] would ${action.type} (fraction ${action.fractionBps / 100}% of balance).`);
+          console.log(`  [dry-run] would ${action.type} (fraction ${action.fractionBps / 100}% of balance)${streamNote}.`);
           continue;
         }
         const balBefore = await withRetry(() => provider.getBalance(posWallet.address));
@@ -879,20 +908,37 @@ async function main() {
           const { amountOut } = await withRetry(() => quoteSellFromReserves(provider, pos.token, amountIn));
           const minOut = (amountOut * BigInt(10000 - (config.exitSlippageBps ?? 200))) / 10000n;
           const deadline = Math.floor(Date.now() / 1000) + 1200;
+          // Safe-streaming (user, 2026-11-17): proceeds go to the Safe
+          // when the selling wallet holds more than the threshold
+          // (balBefore, read just above); otherwise back to the wallet
+          // so the 1 ETH working capital is never drained. ONLY the
+          // `to` field changes — no extra transfer, no new on-chain
+          // footprint beyond a field that already existed.
+          const safeTo = profitSafeRecipient({ config, walletBalanceWei: balBefore });
+          const sellTo = safeTo ?? posWallet.address;
           const tx = await broadcast(
-            buildRouterSellRequest({ token: pos.token, amountIn, minOut, to: posWallet.address, deadline }),
+            buildRouterSellRequest({ token: pos.token, amountIn, minOut, to: sellTo, deadline }),
             { confirm: true, signer: posSigner },
           );
           receipt = await tx.wait(1);
           if (receipt.status !== 1) throw new Error(`Router sell reverted: ${tx.hash}`);
-          const { nativeOutWei, gasWei } = await sellProceeds(provider, posWallet.address, balBefore, receipt);
-          pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
+          // Proceeds are measured from the Swap event, NOT the wallet
+          // balance: when `to` is the Safe the wallet delta is ~0 and
+          // would record every streamed sell as a ~100% loss (and trip
+          // the daily loss guard). Fail closed when the receipt has no
+          // Swap event — the position is left for a reconciled run
+          // instead of recording 0 proceeds.
+          const swapOutWei = swapEventNativeOutWei(receipt);
+          if (swapOutWei === null) throw new Error(`Router sell ${tx.hash}: no Swap event in receipt — cannot measure proceeds, leaving position for reconcile`);
+          const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
+          const nativeOutWei = swapOutWei;
+          pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString(), ...(safeTo ? { to: safeTo } : {}) });
           pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
           if (pos.soldBps >= 10000) pos.status = 'closed';
           saveJson(statePath, state); // persist immediately — see buy save above.
           // eslint-disable-next-line no-console
-          console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash}). Sold so far: ${pos.soldBps / 100}%.`);
-          await notifyTelegram(env, formatSellAlert({ symbol: pos.symbol ?? pos.token, actionType: action.type, nativeOutEth: ethers.formatEther(nativeOutWei), soldBps: pos.soldBps, status: pos.status, txHash: tx.hash, netEth: pos.soldBps >= 10000 ? positionPnl(pos).netEth : null }));
+          console.log(`    sold ${ethers.formatEther(amountIn)} tokens for ${ethers.formatEther(nativeOutWei)} ETH (tx ${tx.hash})${safeTo ? ' -> Safe' : ''}. Sold so far: ${pos.soldBps / 100}%.`);
+          await notifyTelegram(env, formatSellAlert({ symbol: pos.symbol ?? pos.token, actionType: action.type, nativeOutEth: ethers.formatEther(nativeOutWei), soldBps: pos.soldBps, status: pos.status, txHash: tx.hash, netEth: pos.soldBps >= 10000 ? positionPnl(pos).netEth : null, streamedToSafe: Boolean(safeTo) }));
         }
         await sleep(200);
       }

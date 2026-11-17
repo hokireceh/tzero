@@ -65,6 +65,7 @@ import { amountOutForReserves } from '../src/tzero/chain.mjs';
 import { listFaucets } from '../src/tzero/faucet.mjs';
 import {
   T0_TOKEN,
+  dailyLossLimitReached,
   distinctBuyers,
   distinctTraders,
   estimateSniperPoints,
@@ -79,9 +80,12 @@ import {
   ownTokenExclusions,
   positionPnl,
   pruneSeen,
+  profitSafeRecipient,
+  profitSafeThresholdWei,
   selectCandidates as selectSniperCandidates,
   sniperStateFor,
   summarizePnl,
+  swapEventNativeOutWei,
   todayUtc,
   validateSniperConfig,
 } from '../src/tzero/sniper.mjs';
@@ -977,6 +981,75 @@ test('sniper: config validation rejects missing/out-of-range values, never defau
   assert.deepEqual(validateSniperConfig({ ...SNIPER_CONFIG, exitSlippageBps: undefined }), []);
   assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, maxBuysPerDayUtc: 0 }).some((e) => /maxBuysPerDayUtc/.test(e)));
   assert.ok(validateSniperConfig(null).length > 0);
+});
+
+test('sniper: profit Safe-streaming threshold picks the recipient by wallet balance', () => {
+  const SAFE = '0xd2EEAaAA00219B4fb093bc352381f2a9dFA617b0';
+  const cfg = { profitSafeAddress: SAFE, profitSafeThresholdEth: '1' };
+  // Above the threshold -> Safe; at/below -> wallet (null).
+  assert.equal(profitSafeRecipient({ config: cfg, walletBalanceWei: ethers.parseEther('1.5') }), SAFE);
+  assert.equal(profitSafeRecipient({ config: cfg, walletBalanceWei: ethers.parseEther('1') }), null);
+  assert.equal(profitSafeRecipient({ config: cfg, walletBalanceWei: ethers.parseEther('0.5') }), null);
+  // Streaming off without an address (incl. the guard server config).
+  assert.equal(profitSafeRecipient({ config: {}, walletBalanceWei: ethers.parseEther('5') }), null);
+  assert.equal(profitSafeRecipient({ config: { profitSafeAddress: 'not-an-address', profitSafeThresholdEth: '1' }, walletBalanceWei: ethers.parseEther('5') }), null);
+  // Threshold parsing: explicit value, default 1 ETH, disabled without address.
+  assert.equal(profitSafeThresholdWei(cfg), ethers.parseEther('1'));
+  assert.equal(profitSafeThresholdWei({ profitSafeAddress: SAFE }), ethers.parseEther('1'));
+  assert.equal(profitSafeThresholdWei({}), 0n);
+  assert.equal(profitSafeThresholdWei({ profitSafeAddress: SAFE, profitSafeThresholdEth: '0.5' }), ethers.parseEther('0.5'));
+});
+
+test('sniper: router-sell proceeds are measured from the Swap event, not the wallet balance', () => {
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const swapTopic = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822';
+  const swapLog = (a0out, a1out) => ({
+    topics: [swapTopic],
+    data: coder.encode(['uint256', 'uint256', 'uint256', 'uint256'], [0n, 0n, a0out, a1out]),
+  });
+  // WETH on the token0 side.
+  assert.equal(swapEventNativeOutWei({ logs: [swapLog(ethers.parseEther('0.15'), 0n)] }), ethers.parseEther('0.15'));
+  // WETH on the token1 side.
+  assert.equal(swapEventNativeOutWei({ logs: [swapLog(0n, ethers.parseEther('0.07'))] }), ethers.parseEther('0.07'));
+  // Unrelated logs are ignored; a receipt with no Swap event -> null
+  // (fail closed — the caller must never record 0 proceeds).
+  const otherLog = { topics: [`0x${'00'.repeat(32)}`], data: coder.encode(['uint256'], [1n]) };
+  assert.equal(swapEventNativeOutWei({ logs: [otherLog, swapLog(ethers.parseEther('0.2'), 0n)] }), ethers.parseEther('0.2'));
+  assert.equal(swapEventNativeOutWei({ logs: [otherLog] }), null);
+  assert.equal(swapEventNativeOutWei({ logs: [] }), null);
+  assert.equal(swapEventNativeOutWei({}), null);
+});
+
+test('sniper: daily loss guard floors its denominator at the Safe-streaming threshold', () => {
+  // One closed position bought today: bought 0.10, sold 0.06 -> net -0.04 ETH.
+  const lossPos = {
+    status: 'closed',
+    boughtAtMs: SNIPER_NOW,
+    buyEthWei: ethers.parseEther('0.1').toString(),
+    buyGasWei: '0',
+    sells: [{ nativeOutWei: ethers.parseEther('0.06').toString(), gasWei: '0' }],
+  };
+  const base = { positions: [lossPos], nowMs: SNIPER_NOW };
+  // No floor: 5% of a 0.5 ETH wallet = 0.025 limit -> -0.04 trips it.
+  assert.equal(dailyLossLimitReached({ ...base, walletBalanceWei: ethers.parseEther('0.5') }).reached, true);
+  // Floored at the 1 ETH threshold: limit 0.05 -> -0.04 does not trip it.
+  const floored = dailyLossLimitReached({ ...base, walletBalanceWei: ethers.parseEther('0.5'), minBalanceWei: ethers.parseEther('1') });
+  assert.equal(floored.reached, false);
+  assert.equal(floored.limitWei, ethers.parseEther('0.05'));
+  // Above the floor the guard behaves exactly as before.
+  assert.equal(dailyLossLimitReached({ ...base, walletBalanceWei: ethers.parseEther('4.6'), minBalanceWei: ethers.parseEther('1') }).limitWei, ethers.parseEther('0.23'));
+  // No minBalanceWei passed -> old behavior preserved.
+  assert.equal(dailyLossLimitReached({ ...base, walletBalanceWei: ethers.parseEther('4.6') }).limitWei, ethers.parseEther('0.23'));
+});
+
+test('sniper: config validation accepts the profit Safe-streaming fields, rejects bad ones', () => {
+  const SAFE = '0xd2EEAaAA00219B4fb093bc352381f2a9dFA617b0';
+  assert.deepEqual(validateSniperConfig({ ...SNIPER_CONFIG, profitSafeAddress: SAFE, profitSafeThresholdEth: '1' }), []);
+  assert.deepEqual(validateSniperConfig(SNIPER_CONFIG), []); // streaming off stays valid
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, profitSafeAddress: '0x123' }).some((e) => /profitSafeAddress/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, profitSafeAddress: SAFE, profitSafeThresholdEth: '0' }).some((e) => /profitSafeThresholdEth/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, profitSafeAddress: SAFE, profitSafeThresholdEth: 'abc' }).some((e) => /profitSafeThresholdEth/.test(e)));
+  assert.ok(validateSniperConfig({ ...SNIPER_CONFIG, profitSafeThresholdEth: '1' }).some((e) => /profitSafeAddress/.test(e)));
 });
 
 test('sniper: first-seen tracking keeps the earliest sighting per token', () => {
