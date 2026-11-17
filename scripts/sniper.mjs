@@ -24,7 +24,7 @@ import { ethers } from 'ethers';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RPC_URL, CONTRACTS } from '../src/tzero/config.mjs';
+import { CONTRACTS } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
 import { getFeed, getMission, getMissionTrades } from '../src/tzero/api.mjs';
 import { getPointsFor } from '../src/tzero/points.mjs';
@@ -48,6 +48,7 @@ import {
   buildRouterSellRequest,
   buildSellRequest,
 } from '../src/tzero/writes.mjs';
+import { BROADCAST_PACE_MS, RpcEndpointPool, isRateLimitError, waitForReceipt } from '../src/tzero/rpc.mjs';
 import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
 import { sendMessage, createThrottledSender } from '../src/telegram/notify.mjs';
 import { formatBuyAlert, formatSellAlert } from '../src/telegram/alerts.mjs';
@@ -99,35 +100,18 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** True when err is a provider rate limit (429 / -32007 / 'compute units'). */
-function isRateLimitError(err) {
-  const msg = err?.error?.message ?? err?.message ?? '';
-  return (
-    err?.error?.code === -32007 ||
-    err?.error?.code === 429 ||
-    /request limit|rate limit|429|too many requests|compute units/i.test(msg)
-  );
-}
-
-/** Infura Core: 500 credits/sec burst. A scan fires several reads
- * (balance, quote, token balance) within ~one second and then a buy
- * send — the send can trip 429 even when the reads passed. Pace the
- * send into the next 1s window (2026-11-17: 2nd burst incident, 01:34
- * WIB, blocked a $BCN0 buy). */
-const BROADCAST_PACE_MS = 1000;
-
-async function withRetry(fn, attempts = 5) {
-  let delay = 500;
-  for (let i = 0; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (!isRateLimitError(err) || i === attempts - 1) throw err;
-      await sleep(delay + Math.random() * 200);
-      delay *= 2;
-    }
-  }
-}
+/** Resilient RPC (2026-11-17, user: "ya boleh" — migrate sniper to the
+ * RpcEndpointPool): isRateLimitError, BROADCAST_PACE_MS and the
+ * retry-with-rotation transport now come from src/tzero/rpc.mjs
+ * (same pool gb-runner uses since commit 9d80498). The withRetry alias
+ * over pool.call lives inside main() so every closure below reads the
+ * CURRENT provider at call time. */
+/** Run-wide RPC retry budget for one scan. The pool only spends it on
+ * retryable failures — a healthy scan never touches it. 600 s covers a
+ * healthy slow scan (51–426 s observed) with headroom, but fails fast
+ * instead of hanging 30–48 min when every endpoint is throttled or
+ * stalled (pid 11706, 2026-11-17). */
+const SNIPER_RPC_RUN_BUDGET_MS = 600_000;
 
 function loadJson(path, fallback) {
   if (!existsSync(path)) return fallback;
@@ -168,15 +152,17 @@ async function notifyTelegram(env, text) {
  * cost. Curve sells always pay the selling wallet (launchpad.sell has no
  * recipient parameter), so the delta is exact. Router sells use
  * swapEventNativeOutWei instead — when proceeds stream to the Safe the
- * wallet delta is ~0 and would record every streamed sell as a loss. */
-async function sellProceeds(provider, walletAddress, balanceBeforeWei, receipt) {
-  const balanceAfterWei = await withRetry(() => provider.getBalance(walletAddress));
+ * wallet delta is ~0 and would record every streamed sell as a loss.
+ * Reads go through the pool (retry + rotation); pool.provider is read
+ * at call time so a rotated endpoint is used. */
+async function sellProceeds(pool, walletAddress, balanceBeforeWei, receipt) {
+  const balanceAfterWei = await pool.call(() => pool.provider.getBalance(walletAddress));
   const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
   return { nativeOutWei: balanceAfterWei - balanceBeforeWei + gasWei, gasWei };
 }
 
-async function ensureAllowance(provider, signer, token, spender, amountWei, live) {
-  const allowance = await withRetry(() => erc20(token, provider).allowance(signer.address, spender));
+async function ensureAllowance(pool, signer, token, spender, amountWei, live) {
+  const allowance = await pool.call(() => erc20(token, pool.provider).allowance(signer.address, spender));
   if (allowance >= amountWei) return null;
   if (!live) {
     // eslint-disable-next-line no-console
@@ -184,7 +170,9 @@ async function ensureAllowance(provider, signer, token, spender, amountWei, live
     return null;
   }
   const tx = await broadcast(buildApproveRequest({ token, spender, amountWei }), { confirm: true, signer });
-  const receipt = await tx.wait(1);
+  // Receipt wait survives endpoint rotation (pool) — a 429 during the
+  // wait no longer orphans the tx (sniper $TURTL / $0.01ETH, 2026-11-17).
+  const receipt = await waitForReceipt(pool, tx);
   if (receipt.status !== 1) throw new Error(`Approve reverted: ${tx.hash}`);
   return tx.hash;
 }
@@ -195,9 +183,29 @@ async function main() {
   const env = loadEnv(root);
   const slots = listWalletSlots(env);
   const slotByIndex = new Map(slots.map((s) => [s.index, s]));
-  const provider = new ethers.JsonRpcProvider(RPC_URL, 84532, { staticNetwork: true });
-  const chainId = await withRetry(() => provider.send('eth_chainId', []));
-  if (chainId !== '0x14a34') throw new Error(`Wrong chain: ${chainId}, expected Base Sepolia 0x14a34`);
+  // Resilient RPC (2026-11-17, user: "ya boleh" — migrate sniper to the
+  // RpcEndpointPool, same as gb-runner since commit 9d80498): 15 s
+  // per-request timeout, retry/backoff with endpoint rotation
+  // (Infura -> sepolia.base.org -> publicnode), run-wide budget so a
+  // scan fails fast instead of hanging 30–48 min on a stalled endpoint.
+  // `provider` is a `let`: the pool rebinds it on every rotation and all
+  // closures below read it at call time, so later reads/writes use the
+  // live endpoint. No URL (and no key) is ever logged. The raw
+  // JsonRpcProvider had no per-request timeout (ethers default 300 s),
+  // which is how one stalled getChainId ate 2–3 min (pid 2506).
+  let provider = null;
+  const pool = new RpcEndpointPool({
+    runBudgetMs: SNIPER_RPC_RUN_BUDGET_MS,
+    onRotate: (p, i) => {
+      provider = p;
+      // eslint-disable-next-line no-console
+      console.log(`RPC rotated to fallback endpoint ${i + 1}/${pool.endpointCount} (previous endpoint rate-limited or stalled).`);
+    },
+  });
+  provider = pool.provider;
+  // Same call shape as the old local withRetry, now pool-backed.
+  const withRetry = (fn, attempts = 5) => pool.call(fn, { attempts });
+  await pool.checkChain();
 
   // ---- points command: check the points of every wallet that holds a
   // sniper position (positions rotate across wallets since 2026-11-11, so
@@ -654,7 +662,7 @@ async function main() {
       console.log(`  buy $${c.symbol ?? '?'} rate-limited (${err.message}) — skipping, next scan retries.`);
       continue;
     }
-    const receipt = await tx.wait(1);
+    const receipt = await waitForReceipt(pool, tx);
     if (receipt.status !== 1) throw new Error(`Sniper buy reverted: ${tx.hash}`);
     const tokenBalAfter = await withRetry(() => erc20(c.token, provider).balanceOf(buySlot.address));
     const gasWei = BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n);
@@ -883,7 +891,7 @@ async function main() {
           // (needs approval) is UNVERIFIED from the docs; approve the
           // launchpad first if allowance is insufficient — the same
           // defensive pattern the GB runner uses for router sells.
-          await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.launchpad, amountIn, live);
+          await ensureAllowance(pool, posSigner, pos.token, CONTRACTS.launchpad, amountIn, live);
           const quote = await withRetry(() => quoteSell(provider, pos.token, amountIn));
           // Exit slippage (user, 2026-11-12: "atur aja") — exits tolerate
           // 2% (7 reverts at 1% on fast moves); buys stay at 1%.
@@ -892,9 +900,9 @@ async function main() {
           // would otherwise revert.
           const minOut = computeMinOut(quote.nativeOut, config.exitSlippageBps ?? 200);
           const tx = await broadcast(buildSellRequest({ token: pos.token, tokensIn: amountIn, minNativeOut: minOut }), { confirm: true, signer: posSigner });
-          receipt = await tx.wait(1);
+          receipt = await waitForReceipt(pool, tx);
           if (receipt.status !== 1) throw new Error(`${action.type} sell reverted: ${tx.hash}`);
-          const { nativeOutWei, gasWei } = await sellProceeds(provider, posWallet.address, balBefore, receipt);
+          const { nativeOutWei, gasWei } = await sellProceeds(pool, posWallet.address, balBefore, receipt);
           pos.sells.push({ tx: tx.hash, atMs: Date.now(), type: action.type, fractionBps: action.fractionBps, nativeOutWei: nativeOutWei.toString(), gasWei: gasWei.toString() });
           pos.soldBps = Math.min(10000, (pos.soldBps ?? 0) + action.fractionBps);
           if (pos.soldBps >= 10000) pos.status = 'closed';
@@ -904,7 +912,7 @@ async function main() {
           await notifyTelegram(env, formatSellAlert({ symbol: pos.symbol ?? pos.token, actionType: action.type, nativeOutEth: ethers.formatEther(nativeOutWei), soldBps: pos.soldBps, status: pos.status, txHash: tx.hash, netEth: pos.soldBps >= 10000 ? positionPnl(pos).netEth : null }));
         } else {
           // Router sell (graduated): fraction of the current balance.
-          await ensureAllowance(provider, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
+          await ensureAllowance(pool, posSigner, pos.token, CONTRACTS.tzeroSwapRouter, amountIn, live);
           const { amountOut } = await withRetry(() => quoteSellFromReserves(provider, pos.token, amountIn));
           const minOut = (amountOut * BigInt(10000 - (config.exitSlippageBps ?? 200))) / 10000n;
           const deadline = Math.floor(Date.now() / 1000) + 1200;
@@ -920,7 +928,7 @@ async function main() {
             buildRouterSellRequest({ token: pos.token, amountIn, minOut, to: sellTo, deadline }),
             { confirm: true, signer: posSigner },
           );
-          receipt = await tx.wait(1);
+          receipt = await waitForReceipt(pool, tx);
           if (receipt.status !== 1) throw new Error(`Router sell reverted: ${tx.hash}`);
           // Proceeds are measured from the Swap event, NOT the wallet
           // balance: when `to` is the Safe the wallet delta is ~0 and
