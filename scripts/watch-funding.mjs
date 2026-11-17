@@ -16,9 +16,10 @@ import { ethers } from 'ethers';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getSepoliaProvider, buildDirectDepositRequest } from './bridge-to-base.mjs';
-import { RPC_URL } from '../src/tzero/config.mjs';
+import { buildDirectDepositRequest } from './bridge-to-base.mjs';
+import { SEPOLIA_CHAIN_ID, SEPOLIA_RPC_URLS } from '../src/tzero/config.mjs';
 import { loadEnv } from '../src/tzero/env.mjs';
+import { BROADCAST_PACE_MS, RpcEndpointPool, waitForReceipt } from '../src/tzero/rpc.mjs';
 import { accumulatePending, bridgeAmountFor, parseEth } from '../src/tzero/funding.mjs';
 import { listWalletSlots, slotKeys } from '../src/tzero/wallets.mjs';
 
@@ -28,25 +29,6 @@ const statePath = join(root, 'state', 'funding-state.json');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Retry a provider call on public-RPC rate limits (backoff + jitter). */
-async function withRetry(fn, attempts = 5) {
-  let delay = 500;
-  for (let i = 0; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const msg = err?.error?.message ?? err?.message ?? '';
-      const rateLimited =
-        err?.error?.code === -32007 ||
-        err?.error?.code === 429 ||
-        /request limit|rate limit|429|too many requests|compute units/i.test(msg);
-      if (!rateLimited || i === attempts - 1) throw err;
-      await sleep(delay + Math.random() * 200);
-      delay *= 2;
-    }
-  }
 }
 
 function loadJson(path, fallback) {
@@ -64,14 +46,51 @@ export async function runWatchFunding({ live = false } = {}) {
   const state = loadJson(statePath, { version: 1, wallets: {} });
   if (!state.wallets) state.wallets = {};
 
-  const sepolia = await getSepoliaProvider();
-  const base = new ethers.JsonRpcProvider(RPC_URL, 84532, { staticNetwork: true });
+  // Save state IMMEDIATELY after a bridge lands (live only) — a crash
+  // later in the run must never lose a recorded bridge. The end-of-run
+  // save stays as well. (Same pattern as gb-runner's saveStateNow.)
+  const saveStateNow = () => {
+    if (!live) return;
+    mkdirSync(join(root, 'state'), { recursive: true });
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+  };
+
+  // Resilient RPC (2026-11-17, user: "lo atur aja bagaimana harusnya" —
+  // migrate watch-funding to the RpcEndpointPool, same as gb-runner and
+  // the sniper): the old code built two raw JsonRpcProviders with no
+  // per-request timeout (ethers default 300 s), so one stalled Sepolia
+  // read hung the whole run until the 900 s cron timeout. Two pool
+  // instances now: L1 Sepolia (balance reads + bridge broadcasts) and
+  // Base Sepolia (balance reads, display only). Both: 15 s per-request
+  // timeout, retry/backoff with endpoint rotation, 120 s run budget
+  // (pool default) so the run fails fast instead of hanging. The L1
+  // endpoints come from SEPOLIA_RPC_URLS (publicnode first; rpc.sepolia.org
+  // and drpc are dead — the pool fails over past them after the chain-id
+  // check). All reads go through pool.call, which re-reads pool.provider
+  // at call time, so rotations are respected. No URL (and no key) is
+  // ever logged.
+  const l1Pool = new RpcEndpointPool({
+    endpoints: SEPOLIA_RPC_URLS,
+    chainId: SEPOLIA_CHAIN_ID,
+    onRotate: (p, i) => {
+      // eslint-disable-next-line no-console
+      console.log(`L1 Sepolia RPC rotated to fallback endpoint ${i + 1}/${l1Pool.endpointCount} (previous endpoint rate-limited or stalled).`);
+    },
+  });
+  const l2Pool = new RpcEndpointPool({
+    onRotate: (p, i) => {
+      // eslint-disable-next-line no-console
+      console.log(`Base Sepolia RPC rotated to fallback endpoint ${i + 1}/${l2Pool.endpointCount} (previous endpoint rate-limited or stalled).`);
+    },
+  });
+  await l1Pool.checkChain();
+  await l2Pool.checkChain();
   const results = [];
 
   for (const slot of slots) {
     const entry = state.wallets[slot.address] ?? { pendingWei: '0', totalBridgedWei: '0' };
-    const sepoliaBal = await withRetry(() => sepolia.getBalance(slot.address));
-    const baseBal = await withRetry(() => base.getBalance(slot.address));
+    const sepoliaBal = await l1Pool.call(() => l1Pool.provider.getBalance(slot.address));
+    const baseBal = await l2Pool.call(() => l2Pool.provider.getBalance(slot.address));
     const acc = accumulatePending({
       lastSeenBalanceWei: entry.lastSeenBalanceWei ?? null,
       pendingWei: entry.pendingWei ?? '0',
@@ -92,14 +111,27 @@ export async function runWatchFunding({ live = false } = {}) {
         skipped = !enabled ? 'auto-bridge disabled in config/funding.json' : 'dry-run';
       } else {
         const { privateKeyKey } = slotKeys(slot.index);
-        const signer = new ethers.Wallet(env[privateKeyKey], sepolia);
+        // Signer from the pool's CURRENT provider (after any rotation
+        // during the reads above) — same pattern as gb-runner's signerFor.
+        // A signer bound to a stale endpoint would sign for the wrong
+        // chain or send into a dead edge.
+        const signer = new ethers.Wallet(env[privateKeyKey], l1Pool.provider);
         const request = buildDirectDepositRequest({ to: slot.address, amountWei: amount });
+        // Pace the send out of the burst of reads above (skill: space
+        // broadcasts >= 1 s when several wallets share one RPC).
+        await sleep(BROADCAST_PACE_MS);
         const tx = await signer.sendTransaction({ to: request.to, value: request.value, data: request.data });
-        const receipt = await tx.wait(1);
+        // Receipt wait survives endpoint rotation (pool) and is bounded
+        // (120 s) — a 429 during the wait no longer hangs the run or
+        // orphans the bridge. On timeout the error carries the tx hash;
+        // the run fails fast and the next run re-derives pending from
+        // on-chain balances (accumulatePending only grows on positive
+        // deltas), so a landed bridge is never re-sent.
+        const receipt = await waitForReceipt(l1Pool, tx);
         if (receipt.status !== 1) throw new Error(`Bridge from wallet #${slot.index} reverted: ${tx.hash}`);
         txHash = tx.hash;
         pendingWei -= amount;
-        const postBal = await withRetry(() => sepolia.getBalance(slot.address));
+        const postBal = await l1Pool.call(() => l1Pool.provider.getBalance(slot.address));
         lastSeenBalanceWei = postBal;
         entry.totalBridgedWei = (BigInt(entry.totalBridgedWei ?? '0') + amount).toString();
         entry.lastBridgeTx = txHash;
@@ -112,6 +144,9 @@ export async function runWatchFunding({ live = false } = {}) {
       pendingWei: pendingWei.toString(),
       lastSeenBalanceWei: lastSeenBalanceWei.toString(),
     };
+    // Save immediately after a bridge lands (live only) so a later crash
+    // never loses the recorded bridge (skill: save state first).
+    if (txHash) saveStateNow();
     results.push({
       index: slot.index,
       address: slot.address,

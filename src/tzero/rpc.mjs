@@ -1,7 +1,13 @@
-// Resilient RPC transport for the GB loop (Base Sepolia, chain 84532).
+// Resilient RPC transport (default: Base Sepolia, chain 84532).
 // Decision (user, 2026-11-17 ~19:56 WIB — option (a)): retry/backoff 429
 // on gb-runner + publicnode as the second fallback. Infura stays the
 // primary; nothing here upgrades to a paid plan or changes provider.
+//
+// The pool is chain-parameterized (endpoints + chainId constructor
+// options) — watch-funding runs a second instance for Sepolia L1 (chain
+// 11155111) with the same timeout/rotation/budget machinery. The
+// provider is always built with the pool's chainId (staticNetwork), so
+// signers attached to it sign for the right chain.
 //
 // Why this exists: on 2026-11-17 Infura 429'd all day (burst per second,
 // NOT the daily quota — Core plan: 3M credits/day, 500 credits/sec) and
@@ -70,10 +76,10 @@ export function isRetryableRpcError(err) {
   );
 }
 
-function createProvider(url, timeoutMs) {
+function createProvider(url, timeoutMs, chainId) {
   const req = new ethers.FetchRequest(url);
   req.timeout = timeoutMs;
-  return new ethers.JsonRpcProvider(req, CHAIN_ID, { staticNetwork: true });
+  return new ethers.JsonRpcProvider(req, chainId, { staticNetwork: true });
 }
 
 /**
@@ -101,7 +107,7 @@ export class RpcEndpointPool {
     this.requestTimeoutMs = requestTimeoutMs;
     this.onRotate = typeof onRotate === 'function' ? onRotate : null;
     this.index = 0;
-    this.provider = createProvider(this.endpoints[0], requestTimeoutMs);
+    this.provider = createProvider(this.endpoints[0], requestTimeoutMs, this.chainId);
     this.rotations = 0;
   }
 
@@ -121,7 +127,7 @@ export class RpcEndpointPool {
   async checkChain() {
     const id = await this.call(() => this.provider.send('eth_chainId', []), { attempts: 3 });
     if (id !== this.chainIdHex) {
-      throw new Error(`Wrong chain: ${id}, expected Base Sepolia ${this.chainIdHex}`);
+      throw new Error(`Wrong chain: ${id}, expected ${this.chainIdHex} (chain ${this.chainId})`);
     }
     return id;
   }
@@ -137,7 +143,7 @@ export class RpcEndpointPool {
     while (tried.size < this.endpoints.length) {
       this.index = (this.index + 1) % this.endpoints.length;
       tried.add(this.index);
-      this.provider = createProvider(this.endpoints[this.index], this.requestTimeoutMs);
+      this.provider = createProvider(this.endpoints[this.index], this.requestTimeoutMs, this.chainId);
       try {
         const id = await this.provider.send('eth_chainId', []);
         if (id !== this.chainIdHex) throw new Error(`Wrong chain: ${id}, expected ${this.chainIdHex}`);
